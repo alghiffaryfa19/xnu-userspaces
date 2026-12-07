@@ -8,8 +8,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-pub const FORMAT_BGRX8: u32 = 0x42475241; // 'BGRA'
-pub const FORMAT_RGBA16F: u32 = 0x52476841; // 'RGhA'
+pub const FORMAT_BGRX8: u32 = 1;
+pub const FORMAT_RGBA16F: u32 = 2;
 pub const MAX_SIDE: u32 = 16384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

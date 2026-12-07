@@ -2,6 +2,7 @@
 upstream/
 track1-oneios-linux/OneiOS/
 work/
+out/
 target/
 **/target/
 *.img
