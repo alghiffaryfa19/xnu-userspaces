@@ -24,6 +24,8 @@ if [ ! -d "$IMAGE_DIR" ]; then
 fi
 
 rm -f "$WORK_DIR/session/display.sock" "$WORK_DIR/session/input.sock"
+LOG_FILE="$WORK_DIR/session/last-run.log"
+: > "$LOG_FILE"
 
 cleanup() {
   if [ -n "${XNU_PID:-}" ]; then
@@ -46,10 +48,10 @@ trap cleanup EXIT INT TERM
   --config "$CONF" \
   --no-input \
   --gpu "${ONEIOS_GPU:-3d}" \
-  ${ONEIOS_EXTRA_ARGS:-} &
+  ${ONEIOS_EXTRA_ARGS:-} > >(tee -a "$LOG_FILE") 2>&1 &
 XNU_PID=$!
 
-"$WAYLAND_DISP" --proto oneios --socket "$WORK_DIR/session/display.sock" --input-socket "$WORK_DIR/session/input.sock" --width 780 --height 1688 --window-width 340 --window-height 736 --buffer-scale 2 --floating --hz 60 &
+"$WAYLAND_DISP" --proto oneios --socket "$WORK_DIR/session/display.sock" --input-socket "$WORK_DIR/session/input.sock" --width 780 --height 1688 --window-width 340 --window-height 736 --buffer-scale 2 --floating --hz 60 > >(tee -a "$LOG_FILE") 2>&1 &
 DISP_PID=$!
 
 # Exit cleanly as soon as either the Wayland window closes or xnuhost exits.

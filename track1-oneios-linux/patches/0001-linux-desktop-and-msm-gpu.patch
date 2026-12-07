@@ -187,10 +187,10 @@ index a47f20d..f60a4b3 100644
  // Galaxy S24 Ultra), so a blob becomes as many udmabufs ("chunks") as it needs, in the blob's order: a chunk ends where
 diff --git a/runtime/xnuhost/src/gpu3d_msm.rs b/runtime/xnuhost/src/gpu3d_msm.rs
 new file mode 100644
-index 0000000..4493e91
+index 0000000..5c4def9
 --- /dev/null
 +++ b/runtime/xnuhost/src/gpu3d_msm.rs
-@@ -0,0 +1,2038 @@
+@@ -0,0 +1,2082 @@
 +// SPDX-License-Identifier: MIT
 +//! virtio-gpu 3D on mainline Linux `drm/msm` (`/dev/dri/renderD128`):
 +//! serves the `virgl_renderer` `msm` native context protocol directly on top of
@@ -1155,7 +1155,6 @@ index 0000000..4493e91
 +    mappable: bool,
 +    cache_idle: bool,
 +    is_cmd: bool,
-+    uploaded_once: bool,
 +}
 +
 +struct MsmCtx {
@@ -1166,6 +1165,7 @@ index 0000000..4493e91
 +    pending: HashMap<u64, PendingGem>,
 +    objs: HashMap<u32, MsmObj>,
 +    fences: HashMap<(u32, u32), u32>, // (queue_id, guest_fence) -> kernel_fence
++    stale_unmaps: Vec<u32>,
 +    last_fence: u32,
 +    last_queue: u32,
 +    last_dl_fence: u32,
@@ -1264,6 +1264,62 @@ index 0000000..4493e91
 +                let ptr = unsafe { self.pool_host.add((sh_off + SHMEM_SEQNO) as usize) as *const std::sync::atomic::AtomicU32 };
 +                unsafe { (*ptr).swap(seqno, Ordering::SeqCst) };
 +            }
++        }
++    }
++
++    fn flush_ctx_for_iova(&self, fd: RawFd, last_fence: u32, last_queue: u32) {
++        {
++            let (lock, cv) = &*self.fence_inflight;
++            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
++            while *g > 0 {
++                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
++            }
++        }
++        if last_fence != 0 {
++            let mut wf = DrmMsmWaitFence {
++                fence: last_fence,
++                flags: 0,
++                timeout: DrmMsmTimespec { tv_sec: 1, tv_nsec: 0 },
++                queueid: last_queue,
++                pad: 0,
++            };
++            let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_WAIT_FENCE, &mut wf) };
++        }
++    }
++
++    fn set_iova_retry(
++        &self,
++        fd: RawFd,
++        handle: u32,
++        iova: u64,
++        last_fence: u32,
++        last_queue: u32,
++        stale_unmaps: &mut Vec<u32>,
++    ) -> Result<(), Errno> {
++        let mut info = DrmMsmGemInfo {
++            handle,
++            info: MSM_INFO_SET_IOVA,
++            value: iova,
++            len: 0,
++            pad: 0,
++        };
++        match unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) } {
++            Ok(()) => Ok(()),
++            Err(e) if e.0 == libc::ENOSPC || e.0 == libc::EBUSY => {
++                self.flush_ctx_for_iova(fd, last_fence, last_queue);
++                for old_h in stale_unmaps.drain(..) {
++                    let mut unmap = DrmMsmGemInfo {
++                        handle: old_h,
++                        info: MSM_INFO_SET_IOVA,
++                        value: 0,
++                        len: 0,
++                        pad: 0,
++                    };
++                    let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut unmap) };
++                }
++                unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) }
++            }
++            Err(e) => Err(e),
 +        }
 +    }
 +
@@ -1418,7 +1474,6 @@ index 0000000..4493e91
 +                                    mappable: true,
 +                                    cache_idle: false,
 +                                    is_cmd: false,
-+                                    uploaded_once: false,
 +                                });
 +                            }
 +                        }
@@ -1427,38 +1482,32 @@ index 0000000..4493e91
 +                if let Some(obj) = c.objs.get_mut(&res_id) {
 +                    if iova == 0 {
 +                        if obj.iova != 0 {
-+                            // Flush in-flight fences before unmapping an IOVA so active shaders (BR_SP)
-+                            // never hit translation faults on a prematurely unmapped texture/buffer.
-+                            {
-+                                let (lock, cv) = &*self.fence_inflight;
-+                                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-+                                while *g > 0 {
-+                                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
-+                                }
-+                            }
++                            let handle = obj.bo.handle;
 +                            let mut info = DrmMsmGemInfo {
-+                                handle: obj.bo.handle,
++                                handle,
 +                                info: MSM_INFO_SET_IOVA,
 +                                value: 0,
 +                                len: 0,
 +                                pad: 0,
 +                            };
-+                            let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) };
++                            let unmap_err = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) }.is_err();
 +                            obj.iova = 0;
++                            if unmap_err {
++                                c.stale_unmaps.push(handle);
++                            }
 +                        }
 +                    } else if obj.iova != iova {
-+                        let mut info = DrmMsmGemInfo {
-+                            handle: obj.bo.handle,
-+                            info: MSM_INFO_SET_IOVA,
-+                            value: iova,
-+                            len: 0,
-+                            pad: 0,
-+                        };
-+                        if let Err(e) = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) } {
-+                            (self.log)(0, &format!("gpu: msm SET_IOVA failed ctx={ctx_id} res={res_id} iova=0x{iova:x} sz=0x{:x} err={}", obj.bo.alloc_size, e.0));
++                        let last_fence = c.last_fence;
++                        let last_queue = c.last_queue;
++                        let handle = obj.bo.handle;
++                        let alloc_sz = obj.bo.alloc_size;
++                        if let Err(e) = self.set_iova_retry(fd, handle, iova, last_fence, last_queue, &mut c.stale_unmaps) {
++                            (self.log)(0, &format!("gpu: msm SET_IOVA failed ctx={ctx_id} res={res_id} iova=0x{iova:x} sz=0x{alloc_sz:x} err={}", e.0));
 +                            return Err(e);
 +                        }
-+                        obj.iova = iova;
++                        if let Some(obj) = c.objs.get_mut(&res_id) {
++                            obj.iova = iova;
++                        }
 +                    }
 +                } else {
 +                    (self.log)(0, &format!("gpu: msm SET_IOVA unknown res={res_id} ctx={ctx_id} iova=0x{iova:x}"));
@@ -1635,9 +1684,8 @@ index 0000000..4493e91
 +                    }
 +                    if let Some(r) = st.res.get(&res_id) {
 +                        let is_surface = matches!(r.kind, ResKind::GuestSurface);
-+                        let needs_sync = !obj.uploaded_once || obj.mappable || is_surface || is_cmd_bo;
++                        let needs_sync = obj.mappable || is_surface || is_cmd_bo;
 +                        if needs_sync && (obj.iova != 0 || is_cmd_bo) {
-+                            obj.uploaded_once = true;
 +                            if is_surface {
 +                                has_shared_surface = true;
 +                            }
@@ -1823,6 +1871,7 @@ index 0000000..4493e91
 +                pending: HashMap::new(),
 +                objs: HashMap::new(),
 +                fences: HashMap::new(),
++                stale_unmaps: Vec::new(),
 +                last_fence: 0,
 +                last_queue: sq.id,
 +                last_dl_fence: 0,
@@ -1953,21 +2002,16 @@ index 0000000..4493e91
 +                let mut init_iova = 0u64;
 +                if let Some(p) = pending {
 +                    if p.iova != 0 {
-+                        let mut info = DrmMsmGemInfo {
-+                            handle: bo.handle,
-+                            info: MSM_INFO_SET_IOVA,
-+                            value: p.iova,
-+                            len: 0,
-+                            pad: 0,
-+                        };
-+                        if let Err(e) = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) } {
++                        let last_fence = c.last_fence;
++                        let last_queue = c.last_queue;
++                        if let Err(e) = self.set_iova_retry(fd, bo.handle, p.iova, last_fence, last_queue, &mut c.stale_unmaps) {
 +                            (self.log)(0, &format!("gpu: msm create_blob SET_IOVA failed ctx={ctx_id} res={res} iova=0x{:x} sz=0x{:x} err={}", p.iova, bo.alloc_size, e.0));
 +                        } else {
 +                            init_iova = p.iova;
 +                        }
 +                    }
 +                }
-+                c.objs.insert(res, MsmObj { bo, iova: init_iova, gpu_readonly, mappable, cache_idle: false, is_cmd: false, uploaded_once: false });
++                c.objs.insert(res, MsmObj { bo, iova: init_iova, gpu_readonly, mappable, cache_idle: false, is_cmd: false });
 +                st.res.insert(res, MsmRes { kind: ResKind::GuestBo { ctx_id }, size, entries: Arc::from(entries), life: Arc::new(RwLock::new(true)) });
 +                Ok(())
 +            }
@@ -2010,7 +2054,7 @@ index 0000000..4493e91
 +            return Ok(());
 +        }
 +        let bo = ShadowBo::alloc(Arc::clone(&c.fd), r.size, true)?;
-+        c.objs.insert(res_id, MsmObj { bo, iova: 0, gpu_readonly: false, mappable: true, cache_idle: false, is_cmd: false, uploaded_once: false });
++        c.objs.insert(res_id, MsmObj { bo, iova: 0, gpu_readonly: false, mappable: true, cache_idle: false, is_cmd: false });
 +        Ok(())
 +    }
 +
