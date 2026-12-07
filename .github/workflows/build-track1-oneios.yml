@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: MIT
+# Build Track 1 (OneiOS xnuhost + gpu3d_msm + xnu-wayland-display) for Debian 13 arm64,
+# and optionally assemble + split the iOS 27.2.1 (24B156) image set for GitHub Releases.
+#
+# NOTE: If this repository is PUBLIC, keep `build_ios_image: false` or only publish
+# Apple-free binaries (`xnuhost`, `xnu-wayland-display`, `run-wayland.sh`).
+# Uploading Apple IPSW/APFS images to public GitHub Releases may violate Apple's EULA.
+name: build-track1-oneios
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_runtime:
+        description: "Build xnuhost (with gpu3d_msm + xiaomi-pad-6s-pro) and xnu-wayland-display on arm64"
+        type: boolean
+        default: true
+      build_ios_image:
+        description: "Fetch IPSW 24B156, prelink kernel.kc, pack image set, split <1.9GB parts"
+        type: boolean
+        default: true
+      oneios_release_tag:
+        description: "Upstream akshaynexus/OneiOS release tag for prebuilt xnu.macho + Metal bundle"
+        type: string
+        default: "v0.1.63"
+      release_tag:
+        description: "Target GitHub Release tag"
+        type: string
+        default: "track1-24B156"
+      publish_release:
+        description: "Upload artifacts to GitHub Releases"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-track1-oneios-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
+jobs:
+  build-linux-arm64-runtime:
+    if: ${{ inputs.build_runtime }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git curl pkg-config clang llvm lld \
+            libdrm-dev libwayland-dev wayland-protocols libxkbcommon-dev zstd
+
+      - name: Setup Rust (1.93+ with aarch64-unknown-none)
+        run: |
+          rustup target add aarch64-unknown-none
+
+      - name: Build xnu-wayland-display
+        run: |
+          cargo build --release --manifest-path crates/xnu-wayland-display/Cargo.toml
+
+      - name: Clone OneiOS, apply Track 1 patches, and build xnuhost
+        run: |
+          git clone --depth 1 https://github.com/akshaynexus/OneiOS.git /tmp/OneiOS
+          git -C /tmp/OneiOS apply "$GITHUB_WORKSPACE/track1-oneios-linux/patches/0001-linux-desktop-and-msm-gpu.patch"
+          cargo build --release --manifest-path /tmp/OneiOS/runtime/Cargo.toml -p xnuhost --bin xnuhost
+
+      - name: Package arm64 Linux runtime
+        run: |
+          mkdir -p dist/bin dist/profiles
+          cp crates/xnu-wayland-display/target/release/xnu-wayland-display dist/bin/
+          cp /tmp/OneiOS/runtime/target/release/xnuhost dist/bin/
+          cp track1-oneios-linux/profiles/xnuhost.conf dist/profiles/
+          cp track1-oneios-linux/run-wayland.sh dist/
+          tar -C dist -cf - . | zstd -19 -T0 -o xnu-userspaces-track1-arm64.tar.zst
+          sha256sum xnu-userspaces-track1-arm64.tar.zst > xnu-userspaces-track1-arm64.tar.zst.sha256
+          ls -lh xnu-userspaces-track1-arm64.tar.zst
+
+      - name: Upload runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: track1-runtime-arm64
+          path: |
+            xnu-userspaces-track1-arm64.tar.zst
+            xnu-userspaces-track1-arm64.tar.zst.sha256
+
+      - name: Publish runtime to GitHub Release
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: "Track 1 (OneiOS Linux arm64 + 24B156)"
+          files: |
+            xnu-userspaces-track1-arm64.tar.zst
+            xnu-userspaces-track1-arm64.tar.zst.sha256
+
+  build-ios-image:
+    if: ${{ inputs.build_ios_image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift || true
+          sudo apt-get clean || true
+          df -h "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v4
+
+      - name: Install tools and Rust 1.95.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git curl pkg-config zstd
+          rustup toolchain install 1.95.0 --profile minimal
+
+      - name: Clone OneiOS and build oneios-tool
+        run: |
+          git clone --depth 1 https://github.com/akshaynexus/OneiOS.git /tmp/OneiOS
+          cargo +1.95.0 build --release --locked --manifest-path /tmp/OneiOS/tools/oneios-tool/Cargo.toml
+
+      - name: Download prebuilt xnu.macho and NativeAdrenoMetal.bundle
+        run: |
+          TAG="${{ inputs.oneios_release_tag }}"
+          VER="${TAG#v}"
+          curl -fL "https://github.com/akshaynexus/OneiOS/releases/download/${TAG}/oneios-runtime-${VER}-arm64.tar.zst" -o /tmp/runtime.tar.zst
+          mkdir -p /tmp/prebuilt
+          tar --zstd -xf /tmp/runtime.tar.zst -C /tmp/prebuilt
+          rm -f /tmp/runtime.tar.zst
+
+      - name: Build and pack iOS 27.2.1 (24B156) image set
+        run: |
+          mkdir -p /tmp/OneiOS/inputs/24B156 /tmp/out-image
+          /tmp/OneiOS/tools/oneios-tool/target/release/oneios-tool image build \
+            /tmp/OneiOS/profiles/ios-27.2.1-iPhone18,2.toml \
+            --repo /tmp/OneiOS \
+            --indir /tmp/OneiOS/inputs/24B156 \
+            --out /tmp/out-image/24B156 \
+            --xnu /tmp/prebuilt/kernel/24B156/xnu.macho \
+            --metal-plugin /tmp/prebuilt/lib/guest/24B156/NativeAdrenoMetal.bundle \
+            --no-camera --no-fairplay --no-sapd \
+            --scale 2 \
+            --pack
+          rm -rf /tmp/OneiOS/inputs/24B156 /tmp/out-image/24B156
+          ls -lh /tmp/out-image/
+
+      - name: Split packed archive (< 1900 MiB per part) and checksum
+        run: |
+          mkdir -p release-parts
+          ARCHIVE=$(ls /tmp/out-image/*.tar.zst | head -n1)
+          BASENAME=$(basename "$ARCHIVE")
+          split -b 1900M -d -a 2 "$ARCHIVE" "release-parts/${BASENAME}.part-"
+          (cd release-parts && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-parts/
+
+      - name: Publish split image parts to GitHub Release
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: "Track 1 (OneiOS Linux arm64 + 24B156)"
+          files: release-parts/*

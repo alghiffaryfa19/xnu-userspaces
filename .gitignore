@@ -1,5 +1,6 @@
 # Build artifacts, upstream clones, and Apple binaries (never commit Apple files)
 upstream/
+track1-oneios-linux/OneiOS/
 work/
 target/
 **/target/
