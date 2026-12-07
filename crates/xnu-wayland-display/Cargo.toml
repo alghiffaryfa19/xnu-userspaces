@@ -1,0 +1,13 @@
+[package]
+name = "xnu-wayland-display"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Wayland presenter and input forwarder for XNU userspaces (OneiOS / xnulinux) on Linux"
+
+[dependencies]
+libc = "0.2"
+smithay-client-toolkit = { version = "0.20.0", default-features = false, features = ["calloop", "xkbcommon"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+drm-fourcc = "2.2.0"

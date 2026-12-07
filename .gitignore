@@ -1,0 +1,18 @@
+# Build artifacts, upstream clones, and Apple binaries (never commit Apple files)
+upstream/
+work/
+target/
+**/target/
+*.img
+*.kc
+*.macho
+*.ipsw
+*.tar.zst
+*.tar.gz
+*.ko
+*.o
+*.mod
+*.mod.c
+*.symvers
+*.order
+.sdk/
