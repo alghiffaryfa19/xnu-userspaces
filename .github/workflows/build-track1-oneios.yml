@@ -136,7 +136,7 @@ jobs:
 
       - name: Build and pack iOS 27.2.1 (24B156) image set
         run: |
-          /tmp/OneiOS/kernel/fetch.sh XnuPrelink
+          /tmp/OneiOS/scripts/setup/get-references.sh XnuPrelink
           mkdir -p /tmp/OneiOS/inputs/24B156 /tmp/out-image
           /tmp/OneiOS/tools/oneios-tool/target/release/oneios-tool image build \
             /tmp/OneiOS/profiles/ios-27.2.1-iPhone18,2.toml \
