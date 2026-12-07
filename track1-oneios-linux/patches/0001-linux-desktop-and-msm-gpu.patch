@@ -187,10 +187,10 @@ index a47f20d..f60a4b3 100644
  // Galaxy S24 Ultra), so a blob becomes as many udmabufs ("chunks") as it needs, in the blob's order: a chunk ends where
 diff --git a/runtime/xnuhost/src/gpu3d_msm.rs b/runtime/xnuhost/src/gpu3d_msm.rs
 new file mode 100644
-index 0000000..c59eb00
+index 0000000..4493e91
 --- /dev/null
 +++ b/runtime/xnuhost/src/gpu3d_msm.rs
-@@ -0,0 +1,1288 @@
+@@ -0,0 +1,2038 @@
 +// SPDX-License-Identifier: MIT
 +//! virtio-gpu 3D on mainline Linux `drm/msm` (`/dev/dri/renderD128`):
 +//! serves the `virgl_renderer` `msm` native context protocol directly on top of
@@ -201,16 +201,17 @@ index 0000000..c59eb00
 +use std::ffi::CString;
 +use std::mem::size_of;
 +use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-+use std::sync::atomic::{AtomicU64, Ordering};
-+use std::sync::{Arc, Condvar, Mutex};
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, Condvar, Mutex, RwLock};
 +use std::thread::JoinHandle;
++use std::time::Instant;
 +
 +use xh_core::bytes::le;
 +use xh_core::ioctl::{iow, iowr};
 +
-+use crate::gpu3d::{self, Chunk, Entry, Errno, Gpu3d, LogFn, Pool, Retire, POOL_GUARD};
++use crate::gpu3d::{self, Entry, Errno, Gpu3d, LogFn, Pool, Retire};
 +use crate::gpu3d_kgsl_svm::uapi::{
-+    cap, CAPSET_SIZE, VIRTGPU_CAP_BOOL_FALSE, VIRTGPU_CAP_BOOL_TRUE, VIRTGPU_DRM_CONTEXT_MSM,
++    cap, CAPSET_SIZE, VIRTGPU_CAP_BOOL_FALSE, VIRTGPU_DRM_CONTEXT_MSM,
 +};
 +
 +pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
@@ -246,6 +247,14 @@ index 0000000..c59eb00
 +const MSM_PARAM_UBWC_SWIZZLE: u32 = 0x12;
 +const MSM_PARAM_MACROTILE_MODE: u32 = 0x13;
 +
++const MSM_BO_GPU_READONLY: u32 = 0x0002;
++const MSM_BO_CACHED: u32 = 0x0001_0000;
++const MSM_BO_WC: u32 = 0x0002_0000;
++const MSM_PREP_READ: u32 = 0x01;
++const MSM_PREP_NOSYNC: u32 = 0x04;
++const BLOB_FLAG_MAPPABLE: u32 = 0x0001;
++
++const MSM_INFO_GET_OFFSET: u32 = 0x00;
 +const MSM_INFO_GET_IOVA: u32 = 0x01;
 +const MSM_INFO_SET_NAME: u32 = 0x02;
 +const MSM_INFO_SET_IOVA: u32 = 0x04;
@@ -256,16 +265,47 @@ index 0000000..c59eb00
 +const MSM_SUBMIT_BO_NO_IMPLICIT: u32 = 0x0008;
 +const MSM_SUBMIT_BO_FLAGS: u32 = 0x000f;
 +
-+const IOCTL_DMA_BUF_SYNC: u32 = 0x4008_6200; // _IOW('b', 0, __u64)
-+const DMA_BUF_SYNC_RW: u64 = 0x03;
-+const DMA_BUF_SYNC_START: u64 = 0x00;
-+const DMA_BUF_SYNC_END: u64 = 0x04;
-+
++#[cfg(target_arch = "aarch64")]
 +#[inline]
-+fn dma_buf_sync(fd: RawFd, flags: u64) {
-+    let mut f = flags;
-+    let _ = unsafe { xh_core::ioctl::ioctl(fd, IOCTL_DMA_BUF_SYNC, &mut f as *mut u64 as *mut libc::c_void) };
++unsafe fn dcache_clean_range_nodsb(ptr: *const u8, len: usize) {
++    let mut p = (ptr as usize) & !63usize;
++    let end = (ptr as usize).saturating_add(len);
++    while p < end {
++        unsafe {
++            core::arch::asm!("dc cvac, {}", in(reg) p, options(nostack, preserves_flags));
++        }
++        p += 64;
++    }
 +}
++
++#[cfg(target_arch = "aarch64")]
++#[inline]
++unsafe fn dsb_sy() {
++    unsafe {
++        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
++    }
++}
++
++#[cfg(target_arch = "aarch64")]
++#[inline]
++unsafe fn dcache_clean_poc(ptr: *const u8, len: usize) {
++    unsafe {
++        dcache_clean_range_nodsb(ptr, len);
++        dsb_sy();
++    }
++}
++
++#[cfg(not(target_arch = "aarch64"))]
++#[inline]
++unsafe fn dcache_clean_range_nodsb(_ptr: *const u8, _len: usize) {}
++
++#[cfg(not(target_arch = "aarch64"))]
++#[inline]
++unsafe fn dsb_sy() {}
++
++#[cfg(not(target_arch = "aarch64"))]
++#[inline]
++unsafe fn dcache_clean_poc(_ptr: *const u8, _len: usize) {}
 +
 +const SHMEM_SEQNO: u64 = 0;
 +const SHMEM_RSP_MEM_OFFSET: usize = 4;
@@ -302,14 +342,6 @@ index 0000000..c59eb00
 +struct DrmGemClose {
 +    handle: u32,
 +    pad: u32,
-+}
-+
-+#[repr(C)]
-+#[derive(Default)]
-+struct DrmPrimeHandle {
-+    handle: u32,
-+    flags: u32,
-+    fd: i32,
 +}
 +
 +#[repr(C)]
@@ -384,12 +416,14 @@ index 0000000..c59eb00
 +    nr_cmds: u32,
 +    bos: u64,
 +    cmds: u64,
-+    nr_in_syncobjs: u32,
-+    nr_out_syncobjs: u32,
++    fence_fd: i32,
++    queueid: u32,
 +    in_syncobjs: u64,
 +    out_syncobjs: u64,
-+    queueid: u32,
-+    fence_fd: i32,
++    nr_in_syncobjs: u32,
++    nr_out_syncobjs: u32,
++    syncobj_stride: u32,
++    pad: u32,
 +}
 +
 +#[repr(C)]
@@ -422,7 +456,6 @@ index 0000000..c59eb00
 +
 +const IOCTL_DRM_VERSION: u32 = iowr(DRM_IOCTL_BASE, 0x00, size_of::<DrmVersion>());
 +const IOCTL_DRM_GEM_CLOSE: u32 = iow(DRM_IOCTL_BASE, 0x09, size_of::<DrmGemClose>());
-+const IOCTL_DRM_PRIME_FD_TO_HANDLE: u32 = iowr(DRM_IOCTL_BASE, 0x2e, size_of::<DrmPrimeHandle>());
 +
 +const IOCTL_MSM_GET_PARAM: u32 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_MSM_GET_PARAM, size_of::<DrmMsmParam>());
 +const IOCTL_MSM_GEM_NEW: u32 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_MSM_GEM_NEW, size_of::<DrmMsmGemNew>());
@@ -522,7 +555,7 @@ index 0000000..c59eb00
 +    le::put_u32(&mut out, cap::VERSION_MINOR, c.minor);
 +    le::put_u32(&mut out, cap::VERSION_PATCHLEVEL, c.patch);
 +    le::put_u32(&mut out, cap::CONTEXT_TYPE, VIRTGPU_DRM_CONTEXT_MSM);
-+    le::put_u32(&mut out, cap::HAS_CACHED_COHERENT, 1);
++    le::put_u32(&mut out, cap::HAS_CACHED_COHERENT, 0);
 +    le::put_u32(&mut out, cap::PRIORITIES, c.priorities.max(1));
 +    le::put_u64(&mut out, cap::VA_START, c.va_start);
 +    le::put_u64(&mut out, cap::VA_SIZE, c.va_size);
@@ -542,14 +575,587 @@ index 0000000..c59eb00
 +#[derive(Clone, Copy)]
 +struct PendingGem {
 +    iova: u64,
-+    size: u64,
++    _size: u64,
 +    flags: u32,
 +}
 +
++struct ShadowBo {
++    fd: Arc<OwnedFd>,
++    handle: u32,
++    ptr: *mut u8,
++    alloc_size: usize,
++    cached: bool,
++    hashes: Vec<AtomicU64>,
++    sync_lock: Mutex<()>,
++}
++
++unsafe impl Send for ShadowBo {}
++unsafe impl Sync for ShadowBo {}
++
++impl Drop for ShadowBo {
++    fn drop(&mut self) {
++        if !self.ptr.is_null() && self.alloc_size > 0 {
++            unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.alloc_size) };
++        }
++        let mut cl = DrmGemClose { handle: self.handle, pad: 0 };
++        let _ = unsafe { drm_ioctl(self.fd.as_raw_fd(), IOCTL_DRM_GEM_CLOSE, &mut cl) };
++    }
++}
++
++impl ShadowBo {
++    fn alloc(fd: Arc<OwnedFd>, size: u64, cached: bool) -> Result<Arc<Self>, Errno> {
++        let alloc_size = (((size + 4095) & !4095).max(4096)) as usize;
++        let bo_flags = if cached { MSM_BO_CACHED } else { MSM_BO_WC };
++        let mut gn = DrmMsmGemNew { size: alloc_size as u64, flags: bo_flags, handle: 0 };
++        unsafe { drm_ioctl(fd.as_raw_fd(), IOCTL_MSM_GEM_NEW, &mut gn)? };
++        let mut off_info = DrmMsmGemInfo {
++            handle: gn.handle,
++            info: MSM_INFO_GET_OFFSET,
++            value: 0,
++            len: 0,
++            pad: 0,
++        };
++        if let Err(e) = unsafe { drm_ioctl(fd.as_raw_fd(), IOCTL_MSM_GEM_INFO, &mut off_info) } {
++            let mut cl = DrmGemClose { handle: gn.handle, pad: 0 };
++            let _ = unsafe { drm_ioctl(fd.as_raw_fd(), IOCTL_DRM_GEM_CLOSE, &mut cl) };
++            return Err(e);
++        }
++        let ptr = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                alloc_size,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_SHARED,
++                fd.as_raw_fd(),
++                off_info.value as libc::off_t,
++            )
++        };
++        if ptr == libc::MAP_FAILED {
++            let e = Errno::last();
++            let mut cl = DrmGemClose { handle: gn.handle, pad: 0 };
++            let _ = unsafe { drm_ioctl(fd.as_raw_fd(), IOCTL_DRM_GEM_CLOSE, &mut cl) };
++            return Err(e);
++        }
++        let npages = alloc_size / 4096;
++        let hashes = (0..npages).map(|_| AtomicU64::new(0)).collect();
++        Ok(Arc::new(Self {
++            fd,
++            handle: gn.handle,
++            ptr: ptr as *mut u8,
++            alloc_size,
++            cached,
++            hashes,
++            sync_lock: Mutex::new(()),
++        }))
++    }
++}
++
++#[inline]
++unsafe fn hash_page_4k(ptr: *const u8) -> u64 {
++    let words = ptr as *const u64;
++    let mut h0: u64 = 0xcbf29ce484222325;
++    let mut h1: u64 = 0x84222325cbf29ce4;
++    let mut h2: u64 = 0x100000001b3u64;
++    let mut h3: u64 = 0x9e3779b97f4a7c15;
++    let mut i = 0usize;
++    while i < 512 {
++        let w0 = unsafe { *words.add(i) };
++        let w1 = unsafe { *words.add(i + 1) };
++        let w2 = unsafe { *words.add(i + 2) };
++        let w3 = unsafe { *words.add(i + 3) };
++        h0 = (h0 ^ w0).wrapping_mul(0x100000001b3);
++        h1 = (h1 ^ w1).wrapping_mul(0x100000001b3);
++        h2 = (h2 ^ w2).wrapping_mul(0x100000001b3);
++        h3 = (h3 ^ w3).wrapping_mul(0x100000001b3);
++        i += 4;
++    }
++    let h = h0 ^ h1.rotate_left(17) ^ h2.rotate_left(31) ^ h3.rotate_left(47);
++    h | 1
++}
++
++/// Upload a byte range `[start_bo_off .. start_bo_off + max_bytes)` of `entries` into `bo`.
++/// Caller must hold `bo.sync_lock`. Returns `(dirty_bytes, checked_bytes)`.
++fn upload_dirty_range(
++    bo: &ShadowBo,
++    ram_host: *const u8,
++    ram_phys: u64,
++    ram_size: u64,
++    entries: &[Entry],
++    start_entry: usize,
++    start_seg_off: usize,
++    start_bo_off: usize,
++    max_bytes: usize,
++) -> (usize, usize) {
++    if ram_host.is_null() || max_bytes == 0 {
++        return (0, 0);
++    }
++    let mut bo_off = start_bo_off;
++    let mut rem = max_bytes;
++    let mut dirty = 0usize;
++    let mut checked = 0usize;
++    for (idx, e) in entries.iter().enumerate().skip(start_entry) {
++        if rem == 0 || bo_off >= bo.alloc_size {
++            break;
++        }
++        let len = e.length as usize;
++        let mut seg = if idx == start_entry { start_seg_off } else { 0 };
++        if seg >= len {
++            continue;
++        }
++        let avail = (len - seg).min(rem).min(bo.alloc_size - bo_off);
++        let Some(phys_off) = e.addr.checked_sub(ram_phys) else {
++            bo_off += avail;
++            rem -= avail;
++            continue;
++        };
++        if phys_off + len as u64 > ram_size {
++            bo_off += avail;
++            rem -= avail;
++            continue;
++        }
++        let seg_end = seg + avail;
++        while seg < seg_end {
++            let page_idx = bo_off / 4096;
++            let page_rem = 4096 - (bo_off & 4095);
++            let chunk = page_rem.min(seg_end - seg);
++            let src = unsafe { ram_host.add(phys_off as usize + seg) };
++            let dst = unsafe { bo.ptr.add(bo_off) };
++            checked += chunk;
++            if chunk == 4096 && (bo_off & 4095) == 0 && page_idx < bo.hashes.len() {
++                let h = unsafe { hash_page_4k(src) };
++                if bo.hashes[page_idx].load(Ordering::Relaxed) != h {
++                    unsafe {
++                        std::ptr::copy_nonoverlapping(src, dst, 4096);
++                        if bo.cached {
++                            dcache_clean_range_nodsb(dst, 4096);
++                        }
++                    }
++                    bo.hashes[page_idx].store(h, Ordering::Relaxed);
++                    dirty += 4096;
++                }
++            } else {
++                unsafe {
++                    std::ptr::copy_nonoverlapping(src, dst, chunk);
++                    if bo.cached {
++                        dcache_clean_range_nodsb(dst, chunk);
++                    }
++                }
++                if page_idx < bo.hashes.len() {
++                    bo.hashes[page_idx].store(0, Ordering::Relaxed);
++                }
++                dirty += chunk;
++            }
++            seg += chunk;
++            bo_off += chunk;
++            rem -= chunk;
++        }
++    }
++    if dirty > 0 {
++        unsafe { dsb_sy() };
++    }
++    (dirty, checked)
++}
++
++/// Download a byte range `[start_bo_off .. start_bo_off + max_bytes)` of `bo` into guest RAM.
++/// Caller must hold `bo.sync_lock`, `life.read()` (confirmed alive), and have called `MSM_PREP_READ`.
++/// Returns `(changed_bytes, checked_bytes)`.
++fn download_shadow_range(
++    bo: &ShadowBo,
++    ram_host: *mut u8,
++    ram_phys: u64,
++    ram_size: u64,
++    entries: &[Entry],
++    start_entry: usize,
++    start_seg_off: usize,
++    start_bo_off: usize,
++    max_bytes: usize,
++) -> (usize, usize) {
++    if ram_host.is_null() || max_bytes == 0 {
++        return (0, 0);
++    }
++    let mut bo_off = start_bo_off;
++    let mut rem = max_bytes;
++    let mut changed = 0usize;
++    let mut checked = 0usize;
++    for (idx, e) in entries.iter().enumerate().skip(start_entry) {
++        if rem == 0 || bo_off >= bo.alloc_size {
++            break;
++        }
++        let len = e.length as usize;
++        let mut seg = if idx == start_entry { start_seg_off } else { 0 };
++        if seg >= len {
++            continue;
++        }
++        let avail = (len - seg).min(rem).min(bo.alloc_size - bo_off);
++        let Some(phys_off) = e.addr.checked_sub(ram_phys) else {
++            bo_off += avail;
++            rem -= avail;
++            continue;
++        };
++        if phys_off + len as u64 > ram_size {
++            bo_off += avail;
++            rem -= avail;
++            continue;
++        }
++        let seg_end = seg + avail;
++        while seg < seg_end {
++            let page_idx = bo_off / 4096;
++            let page_rem = 4096 - (bo_off & 4095);
++            let chunk = page_rem.min(seg_end - seg);
++            let src = unsafe { bo.ptr.add(bo_off) };
++            let dst = unsafe { ram_host.add(phys_off as usize + seg) };
++            checked += chunk;
++            if chunk == 4096 && (bo_off & 4095) == 0 && page_idx < bo.hashes.len() {
++                let h = unsafe { hash_page_4k(src) };
++                if bo.hashes[page_idx].load(Ordering::Relaxed) != h {
++                    unsafe { std::ptr::copy_nonoverlapping(src, dst, 4096) };
++                    bo.hashes[page_idx].store(h, Ordering::Relaxed);
++                    changed += 4096;
++                }
++            } else {
++                unsafe { std::ptr::copy_nonoverlapping(src, dst, chunk) };
++                if page_idx < bo.hashes.len() {
++                    bo.hashes[page_idx].store(0, Ordering::Relaxed);
++                }
++                changed += chunk;
++            }
++            seg += chunk;
++            bo_off += chunk;
++            rem -= chunk;
++        }
++    }
++    (changed, checked)
++}
++
++fn download_shadow_to_guest(
++    bo: &ShadowBo,
++    life: &RwLock<bool>,
++    ram_host: *mut u8,
++    ram_phys: u64,
++    ram_size: u64,
++    entries: &[Entry],
++) -> (usize, usize) {
++    if ram_host.is_null() {
++        return (0, 0);
++    }
++    let life_g = life.read().unwrap_or_else(|e| e.into_inner());
++    if !*life_g {
++        return (0, 0);
++    }
++    let _guard = bo.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
++    if bo.cached {
++        let mut prep = DrmMsmGemCpuPrep {
++            handle: bo.handle,
++            op: MSM_PREP_READ | MSM_PREP_NOSYNC,
++            timeout: DrmMsmTimespec { tv_sec: 0, tv_nsec: 0 },
++        };
++        let _ = unsafe { drm_ioctl(bo.fd.as_raw_fd(), IOCTL_MSM_GEM_CPU_PREP, &mut prep) };
++    }
++    download_shadow_range(bo, ram_host, ram_phys, ram_size, entries, 0, 0, 0, bo.alloc_size)
++}
++
++const SYNC_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB
++
++struct SyncItem {
++    bo: Arc<ShadowBo>,
++    entries: Arc<[Entry]>,
++    life: Arc<RwLock<bool>>,
++}
++
++struct SyncChunk {
++    item_idx: usize,
++    start_entry: usize,
++    start_seg_off: usize,
++    start_bo_off: usize,
++    max_bytes: usize,
++}
++
++fn push_sync_chunks(chunks: &mut Vec<SyncChunk>, item_idx: usize, alloc_size: usize, entries: &[Entry]) {
++    let mut bo_off = 0usize;
++    let mut entry_idx = 0usize;
++    let mut seg_off = 0usize;
++    while entry_idx < entries.len() && bo_off < alloc_size {
++        let chunk_start_entry = entry_idx;
++        let chunk_start_seg = seg_off;
++        let chunk_start_bo = bo_off;
++        let mut rem = SYNC_CHUNK_BYTES.min(alloc_size - bo_off);
++        let mut planned = 0usize;
++        while rem > 0 && entry_idx < entries.len() {
++            let e_len = entries[entry_idx].length as usize;
++            let avail = e_len.saturating_sub(seg_off);
++            if avail <= rem {
++                planned += avail;
++                bo_off += avail;
++                rem -= avail;
++                entry_idx += 1;
++                seg_off = 0;
++            } else {
++                planned += rem;
++                bo_off += rem;
++                seg_off += rem;
++                rem = 0;
++            }
++        }
++        if planned > 0 {
++            chunks.push(SyncChunk {
++                item_idx,
++                start_entry: chunk_start_entry,
++                start_seg_off: chunk_start_seg,
++                start_bo_off: chunk_start_bo,
++                max_bytes: planned,
++            });
++        }
++    }
++}
++
++struct SyncBatch {
++    is_upload: bool,
++    ram_host: usize,
++    ram_phys: u64,
++    ram_size: u64,
++    items: Vec<SyncItem>,
++    chunks: Vec<SyncChunk>,
++    next_idx: AtomicUsize,
++    dirty: AtomicUsize,
++    checked: AtomicUsize,
++}
++
++struct SyncPoolState {
++    gen: u64,
++    batch: Option<Arc<SyncBatch>>,
++    active_workers: usize,
++}
++
++/// Persistent 3-worker (+ caller = 4 threads) pool for 1 MiB chunked parallel shadow BO upload/download.
++struct SyncPool {
++    run_lock: Mutex<()>,
++    state: Arc<(Mutex<SyncPoolState>, Condvar)>,
++}
++
++impl SyncPool {
++    fn new() -> Self {
++        let state = Arc::new((
++            Mutex::new(SyncPoolState { gen: 0, batch: None, active_workers: 0 }),
++            Condvar::new(),
++        ));
++        for i in 0..3 {
++            let st = Arc::clone(&state);
++            let _ = std::thread::Builder::new()
++                .name(format!("msm-sync-{i}"))
++                .spawn(move || {
++                    let mut seen_gen = 0u64;
++                    loop {
++                        let batch = {
++                            let (lock, cv) = &*st;
++                            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
++                            while g.gen == seen_gen || g.batch.is_none() {
++                                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
++                            }
++                            seen_gen = g.gen;
++                            g.active_workers += 1;
++                            g.batch.clone().unwrap()
++                        };
++                        Self::process_batch(&batch);
++                        let (lock, cv) = &*st;
++                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
++                        g.active_workers -= 1;
++                        if g.active_workers == 0 {
++                            cv.notify_all();
++                        }
++                    }
++                });
++        }
++        Self { run_lock: Mutex::new(()), state }
++    }
++
++    fn process_batch(batch: &SyncBatch) {
++        let mut d_sum = 0usize;
++        let mut c_sum = 0usize;
++        loop {
++            let idx = batch.next_idx.fetch_add(1, Ordering::Relaxed);
++            if idx >= batch.chunks.len() {
++                break;
++            }
++            let ch = &batch.chunks[idx];
++            let item = &batch.items[ch.item_idx];
++            let (d, c) = if batch.is_upload {
++                upload_dirty_range(
++                    &item.bo,
++                    batch.ram_host as *const u8,
++                    batch.ram_phys,
++                    batch.ram_size,
++                    &item.entries,
++                    ch.start_entry,
++                    ch.start_seg_off,
++                    ch.start_bo_off,
++                    ch.max_bytes,
++                )
++            } else {
++                download_shadow_range(
++                    &item.bo,
++                    batch.ram_host as *mut u8,
++                    batch.ram_phys,
++                    batch.ram_size,
++                    &item.entries,
++                    ch.start_entry,
++                    ch.start_seg_off,
++                    ch.start_bo_off,
++                    ch.max_bytes,
++                )
++            };
++            d_sum += d;
++            c_sum += c;
++        }
++        if d_sum > 0 {
++            batch.dirty.fetch_add(d_sum, Ordering::Relaxed);
++        }
++        if c_sum > 0 {
++            batch.checked.fetch_add(c_sum, Ordering::Relaxed);
++        }
++    }
++
++    fn run(
++        &self,
++        is_upload: bool,
++        ram_host: *mut u8,
++        ram_phys: u64,
++        ram_size: u64,
++        items: Vec<SyncItem>,
++    ) -> (usize, usize) {
++        if items.is_empty() || ram_host.is_null() {
++            return (0, 0);
++        }
++        let _run_guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
++        // Acquire read locks on BoLife in address order for downloads, and skip any unref'd BOs.
++        let mut life_arcs: Vec<Arc<RwLock<bool>>> = if !is_upload {
++            let mut v: Vec<_> = items.iter().map(|i| Arc::clone(&i.life)).collect();
++            v.sort_by_key(|l| Arc::as_ptr(l) as usize);
++            v.dedup_by(|a, b| Arc::ptr_eq(a, b));
++            v
++        } else {
++            Vec::new()
++        };
++        let life_guards: Vec<_> =
++            life_arcs.iter().map(|l| l.read().unwrap_or_else(|e| e.into_inner())).collect();
++        let mut live_items = Vec::with_capacity(items.len());
++        if is_upload {
++            live_items = items;
++        } else {
++            for item in items {
++                let alive = life_arcs
++                    .iter()
++                    .zip(&life_guards)
++                    .find(|(l, _)| Arc::ptr_eq(l, &item.life))
++                    .is_some_and(|(_, g)| **g);
++                if alive {
++                    live_items.push(item);
++                }
++            }
++        }
++        if live_items.is_empty() {
++            drop(life_guards);
++            life_arcs.clear();
++            return (0, 0);
++        }
++        // Acquire per-BO sync_lock in sorted address order so MSM_CCMD_GEM_UPLOAD never races.
++        let mut bo_arcs: Vec<Arc<ShadowBo>> = live_items.iter().map(|i| Arc::clone(&i.bo)).collect();
++        bo_arcs.sort_by_key(|b| Arc::as_ptr(b) as usize);
++        bo_arcs.dedup_by(|a, b| Arc::ptr_eq(a, b));
++        let bo_guards: Vec<_> = bo_arcs.iter().map(|b| b.sync_lock.lock().unwrap_or_else(|e| e.into_inner())).collect();
++        // For downloads, invalidate CPU cache once per cached BO before fanning out 1 MiB chunks.
++        if !is_upload {
++            for b in &bo_arcs {
++                if b.cached {
++                    let mut prep = DrmMsmGemCpuPrep {
++                        handle: b.handle,
++                        op: MSM_PREP_READ | MSM_PREP_NOSYNC,
++                        timeout: DrmMsmTimespec { tv_sec: 0, tv_nsec: 0 },
++                    };
++                    let _ = unsafe { drm_ioctl(b.fd.as_raw_fd(), IOCTL_MSM_GEM_CPU_PREP, &mut prep) };
++                }
++            }
++        }
++        let mut chunks = Vec::with_capacity(live_items.len() * 2);
++        for (idx, item) in live_items.iter().enumerate() {
++            push_sync_chunks(&mut chunks, idx, item.bo.alloc_size, &item.entries);
++        }
++        if chunks.is_empty() {
++            drop(bo_guards);
++            drop(life_guards);
++            return (0, 0);
++        }
++        let result = if chunks.len() == 1 {
++            let ch = &chunks[0];
++            let item = &live_items[ch.item_idx];
++            if is_upload {
++                upload_dirty_range(
++                    &item.bo,
++                    ram_host as *const u8,
++                    ram_phys,
++                    ram_size,
++                    &item.entries,
++                    ch.start_entry,
++                    ch.start_seg_off,
++                    ch.start_bo_off,
++                    ch.max_bytes,
++                )
++            } else {
++                download_shadow_range(
++                    &item.bo,
++                    ram_host,
++                    ram_phys,
++                    ram_size,
++                    &item.entries,
++                    ch.start_entry,
++                    ch.start_seg_off,
++                    ch.start_bo_off,
++                    ch.max_bytes,
++                )
++            }
++        } else {
++            let batch = Arc::new(SyncBatch {
++                is_upload,
++                ram_host: ram_host as usize,
++                ram_phys,
++                ram_size,
++                items: live_items,
++                chunks,
++                next_idx: AtomicUsize::new(0),
++                dirty: AtomicUsize::new(0),
++                checked: AtomicUsize::new(0),
++            });
++            {
++                let (lock, cv) = &*self.state;
++                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
++                g.gen += 1;
++                g.batch = Some(Arc::clone(&batch));
++                cv.notify_all();
++            }
++            Self::process_batch(&batch);
++            {
++                let (lock, cv) = &*self.state;
++                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
++                while g.active_workers > 0 {
++                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
++                }
++                g.batch = None;
++            }
++            (batch.dirty.load(Ordering::Relaxed), batch.checked.load(Ordering::Relaxed))
++        };
++        drop(bo_guards);
++        drop(life_guards);
++        result
++    }
++}
++
 +struct MsmObj {
-+    pieces: Vec<(u32, Chunk)>, // (gem_handle, udmabuf chunk)
-+    size: u64,
++    bo: Arc<ShadowBo>,
 +    iova: u64,
++    gpu_readonly: bool,
++    mappable: bool,
++    cache_idle: bool,
++    is_cmd: bool,
++    uploaded_once: bool,
 +}
 +
 +struct MsmCtx {
@@ -562,6 +1168,7 @@ index 0000000..c59eb00
 +    fences: HashMap<(u32, u32), u32>, // (queue_id, guest_fence) -> kernel_fence
 +    last_fence: u32,
 +    last_queue: u32,
++    last_dl_fence: u32,
 +}
 +
 +enum ResKind {
@@ -573,7 +1180,8 @@ index 0000000..c59eb00
 +struct MsmRes {
 +    kind: ResKind,
 +    size: u64,
-+    entries: Vec<Entry>,
++    entries: Arc<[Entry]>,
++    life: Arc<RwLock<bool>>,
 +}
 +
 +struct FenceJob {
@@ -583,6 +1191,10 @@ index 0000000..c59eb00
 +    fd: Arc<OwnedFd>,
 +    msm_fence: u32,
 +    queueid: u32,
++    ram_host: usize,
++    ram_phys: u64,
++    ram_size: u64,
++    downloads: Vec<SyncItem>,
 +}
 +
 +struct State {
@@ -596,16 +1208,22 @@ index 0000000..c59eb00
 +    caps: MsmCaps,
 +    capset: [u8; CAPSET_SIZE],
 +    ram_fd: RawFd,
++    ram_host: *mut u8,
 +    ram_phys: u64,
 +    ram_size: u64,
 +    pool_host: *mut u8,
-+    pool_pa: u64,
 +    log: LogFn,
 +    retire: Arc<Mutex<Option<Retire>>>,
 +    st: Mutex<State>,
++    sync_pool: Arc<SyncPool>,
 +    fence_q: Arc<(Mutex<Vec<FenceJob>>, Condvar)>,
++    fence_inflight: Arc<(Mutex<usize>, Condvar)>,
 +    _waiter: JoinHandle<()>,
 +    submits: AtomicU64,
++    up_us: AtomicU64,
++    up_dirty: AtomicU64,
++    up_checked: AtomicU64,
++    io_us: AtomicU64,
 +}
 +
 +unsafe impl Send for MsmRenderer {}
@@ -647,42 +1265,6 @@ index 0000000..c59eb00
 +                unsafe { (*ptr).swap(seqno, Ordering::SeqCst) };
 +            }
 +        }
-+    }
-+
-+    fn read_guest(&self, entries: &[Entry], offset: u64, out: &mut [u8]) -> Result<(), Errno> {
-+        let mut cur = 0u64;
-+        let mut written = 0usize;
-+        for e in entries {
-+            let seg_end = cur + e.length as u64;
-+            if seg_end <= offset {
-+                cur = seg_end;
-+                continue;
-+            }
-+            let seg_off = offset.saturating_sub(cur);
-+            let avail = (e.length as u64 - seg_off) as usize;
-+            let take = avail.min(out.len() - written);
-+            let phys_off = (e.addr + seg_off).checked_sub(self.ram_phys).ok_or(Errno(libc::EFAULT))?;
-+            if phys_off + take as u64 > self.ram_size {
-+                return Err(Errno(libc::EFAULT));
-+            }
-+            let rc = unsafe {
-+                libc::pread(
-+                    self.ram_fd,
-+                    out[written..written + take].as_mut_ptr() as *mut libc::c_void,
-+                    take,
-+                    phys_off as libc::off_t,
-+                )
-+            };
-+            if rc != take as isize {
-+                return Err(Errno(libc::EIO));
-+            }
-+            written += take;
-+            if written == out.len() {
-+                return Ok(());
-+            }
-+            cur = seg_end;
-+        }
-+        Err(Errno(libc::EFAULT))
 +    }
 +
 +    fn write_guest(&self, entries: &[Entry], offset: u64, data: &[u8]) -> Result<(), Errno> {
@@ -763,14 +1345,12 @@ index 0000000..c59eb00
 +                            if let Some(obj) = c.objs.get(&res_id) {
 +                                if info_op == MSM_INFO_GET_IOVA {
 +                                    le::put_u64(&mut buf, 8, obj.iova);
-+                                } else if let Some(&(handle, _)) = obj.pieces.first() {
-+                                    le::put_u32(&mut buf, 0, handle);
++                                } else {
++                                    le::put_u32(&mut buf, 0, obj.bo.handle);
 +                                    if unsafe { xh_core::ioctl::ioctl(fd, IOCTL_MSM_GEM_INFO, buf.as_mut_ptr() as *mut libc::c_void) }.is_err() {
 +                                        ret = -Errno::last().0;
 +                                    }
 +                                    le::put_u32(&mut buf, 0, res_id);
-+                                } else {
-+                                    ret = -libc::ENOENT;
 +                                }
 +                            } else {
 +                                ret = -libc::ENOENT;
@@ -818,7 +1398,7 @@ index 0000000..c59eb00
 +                let size = le::u64(cmd, 24);
 +                let flags = le::u32(cmd, 32);
 +                let blob_id = le::u32(cmd, 36) as u64;
-+                c.pending.insert(blob_id, PendingGem { iova, size, flags });
++                c.pending.insert(blob_id, PendingGem { iova, _size: size, flags });
 +                Ok(())
 +            }
 +            MSM_CCMD_GEM_SET_IOVA => {
@@ -827,36 +1407,56 @@ index 0000000..c59eb00
 +                }
 +                let iova = le::u64(cmd, 16);
 +                let res_id = le::u32(cmd, 24);
++                if !c.objs.contains_key(&res_id) {
++                    if let Some(r) = st.res.get(&res_id) {
++                        if !r.entries.is_empty() {
++                            if let Ok(bo) = ShadowBo::alloc(Arc::clone(&c.fd), r.size, true) {
++                                c.objs.insert(res_id, MsmObj {
++                                    bo,
++                                    iova: 0,
++                                    gpu_readonly: false,
++                                    mappable: true,
++                                    cache_idle: false,
++                                    is_cmd: false,
++                                    uploaded_once: false,
++                                });
++                            }
++                        }
++                    }
++                }
 +                if let Some(obj) = c.objs.get_mut(&res_id) {
 +                    if iova == 0 {
 +                        if obj.iova != 0 {
-+                            for (handle, _) in &obj.pieces {
-+                                let mut info = DrmMsmGemInfo {
-+                                    handle: *handle,
-+                                    info: MSM_INFO_SET_IOVA,
-+                                    value: 0,
-+                                    len: 0,
-+                                    pad: 0,
-+                                };
-+                                let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) };
++                            // Flush in-flight fences before unmapping an IOVA so active shaders (BR_SP)
++                            // never hit translation faults on a prematurely unmapped texture/buffer.
++                            {
++                                let (lock, cv) = &*self.fence_inflight;
++                                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
++                                while *g > 0 {
++                                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
++                                }
 +                            }
-+                            obj.iova = 0;
-+                        }
-+                    } else if obj.iova != iova {
-+                        let mut cur_va = iova;
-+                        for (handle, chunk) in &obj.pieces {
 +                            let mut info = DrmMsmGemInfo {
-+                                handle: *handle,
++                                handle: obj.bo.handle,
 +                                info: MSM_INFO_SET_IOVA,
-+                                value: cur_va,
++                                value: 0,
 +                                len: 0,
 +                                pad: 0,
 +                            };
-+                            if let Err(e) = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) } {
-+                                (self.log)(0, &format!("gpu: msm SET_IOVA failed ctx={ctx_id} res={res_id} iova=0x{cur_va:x} sz=0x{:x} err={}", chunk.size, e.0));
-+                                return Err(e);
-+                            }
-+                            cur_va += chunk.size;
++                            let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) };
++                            obj.iova = 0;
++                        }
++                    } else if obj.iova != iova {
++                        let mut info = DrmMsmGemInfo {
++                            handle: obj.bo.handle,
++                            info: MSM_INFO_SET_IOVA,
++                            value: iova,
++                            len: 0,
++                            pad: 0,
++                        };
++                        if let Err(e) = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) } {
++                            (self.log)(0, &format!("gpu: msm SET_IOVA failed ctx={ctx_id} res={res_id} iova=0x{iova:x} sz=0x{:x} err={}", obj.bo.alloc_size, e.0));
++                            return Err(e);
 +                        }
 +                        obj.iova = iova;
 +                    }
@@ -873,17 +1473,15 @@ index 0000000..c59eb00
 +                let op = le::u32(cmd, 20);
 +                let mut ret = 0i32;
 +                if let Some(obj) = c.objs.get(&res_id) {
-+                    for (handle, chunk) in &obj.pieces {
-+                        let mut prep = DrmMsmGemCpuPrep {
-+                            handle: *handle,
-+                            op,
-+                            timeout: DrmMsmTimespec { tv_sec: 0, tv_nsec: 0 },
-+                        };
-+                        if unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_CPU_PREP, &mut prep) }.is_err() {
-+                            ret = -libc::EBUSY;
-+                            break;
-+                        }
-+                        dma_buf_sync(chunk.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW);
++                    let mut prep = DrmMsmGemCpuPrep {
++                        handle: obj.bo.handle,
++                        op,
++                        timeout: DrmMsmTimespec { tv_sec: 0, tv_nsec: 0 },
++                    };
++                    if unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_CPU_PREP, &mut prep) }.is_err() {
++                        ret = -libc::EBUSY;
++                    } else if let Some(r) = st.res.get(&res_id) {
++                        download_shadow_to_guest(&obj.bo, &r.life, self.ram_host, self.ram_phys, self.ram_size, &r.entries);
 +                    }
 +                }
 +                let mut rsp = [0u8; 8];
@@ -897,17 +1495,27 @@ index 0000000..c59eb00
 +                }
 +                let res_id = le::u32(cmd, 16);
 +                let nlen = (le::u32(cmd, 20) as usize).min(len - 24);
-+                if let Some(obj) = c.objs.get(&res_id) {
-+                    if let Some((handle, _)) = obj.pieces.first() {
-+                        let mut info = DrmMsmGemInfo {
-+                            handle: *handle,
-+                            info: MSM_INFO_SET_NAME,
-+                            value: cmd[24..24 + nlen].as_ptr() as u64,
-+                            len: nlen as u32,
-+                            pad: 0,
-+                        };
-+                        let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) };
++                let name_bytes = &cmd[24..24 + nlen];
++                if let Some(obj) = c.objs.get_mut(&res_id) {
++                    let trimmed = name_bytes.split(|&b| b == 0).next().unwrap_or(&[]);
++                    match trimmed {
++                        b"ro" => obj.gpu_readonly = true,
++                        b"map" => {
++                            obj.mappable = true;
++                            obj.cache_idle = false;
++                        }
++                        b"idl" => obj.cache_idle = true,
++                        b"act" => obj.cache_idle = false,
++                        _ => {}
 +                    }
++                    let mut info = DrmMsmGemInfo {
++                        handle: obj.bo.handle,
++                        info: MSM_INFO_SET_NAME,
++                        value: name_bytes.as_ptr() as u64,
++                        len: nlen as u32,
++                        pad: 0,
++                    };
++                    let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) };
 +                }
 +                Ok(())
 +            }
@@ -923,6 +1531,25 @@ index 0000000..c59eb00
 +                }
 +                if let Some(r) = st.res.get(&res_id) {
 +                    self.write_guest(&r.entries, off, &cmd[32..32 + data_len])?;
++                }
++                if let Some(obj) = c.objs.get(&res_id) {
++                    let _guard = obj.bo.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
++                    let off_u = off as usize;
++                    if off_u + data_len <= obj.bo.alloc_size {
++                        unsafe {
++                            std::ptr::copy_nonoverlapping(cmd[32..].as_ptr(), obj.bo.ptr.add(off_u), data_len);
++                            if obj.bo.cached {
++                                dcache_clean_poc(obj.bo.ptr.add(off_u), data_len);
++                            } else {
++                                dsb_sy();
++                            }
++                        }
++                        let first_pg = off_u / 4096;
++                        let last_pg = (off_u + data_len.saturating_sub(1)) / 4096;
++                        for pg in first_pg..=last_pg.min(obj.bo.hashes.len().saturating_sub(1)) {
++                            obj.bo.hashes[pg].store(0, Ordering::Relaxed);
++                        }
++                    }
 +                }
 +                Ok(())
 +            }
@@ -944,7 +1571,7 @@ index 0000000..c59eb00
 +                    self.bump_seqno(c, seqno);
 +                    return Ok(());
 +                }
-+                let mut bos = Vec::with_capacity(c.objs.len().max(nr_bos) * 2);
++                let mut bos = Vec::with_capacity(c.objs.len().max(nr_bos));
 +                let mut bo_idx_map = Vec::with_capacity(nr_bos);
 +                let mut seen_res = HashSet::with_capacity(nr_bos);
 +                for i in 0..nr_bos {
@@ -955,15 +1582,12 @@ index 0000000..c59eb00
 +                    let obj = c.objs.get(&res_id).ok_or(Errno(libc::ENOENT))?;
 +                    seen_res.insert(res_id);
 +                    bo_idx_map.push(bos.len() as u32);
-+                    let mut cur_va = if obj.iova != 0 { obj.iova } else { presumed };
-+                    for (handle, chunk) in &obj.pieces {
-+                        bos.push(DrmMsmGemSubmitBo {
-+                            flags: (bflags & MSM_SUBMIT_BO_FLAGS) | MSM_SUBMIT_BO_READ,
-+                            handle: *handle,
-+                            presumed: cur_va,
-+                        });
-+                        cur_va += chunk.size;
-+                    }
++                    let cur_va = if obj.iova != 0 { obj.iova } else { presumed };
++                    bos.push(DrmMsmGemSubmitBo {
++                        flags: (bflags & MSM_SUBMIT_BO_FLAGS) | MSM_SUBMIT_BO_READ,
++                        handle: obj.bo.handle,
++                        presumed: cur_va,
++                    });
 +                }
 +                // Include all other mapped BOs attached to this context so IB2s/shaders/descriptors/IOSurfaces
 +                // are pinned in the GPU address space (Darwin Turnip only lists IB1 BOs in GEM_SUBMIT.bos).
@@ -971,15 +1595,11 @@ index 0000000..c59eb00
 +                    if obj.iova == 0 || seen_res.contains(&res_id) {
 +                        continue;
 +                    }
-+                    let mut cur_va = obj.iova;
-+                    for (handle, chunk) in &obj.pieces {
-+                        bos.push(DrmMsmGemSubmitBo {
-+                            flags: MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE | MSM_SUBMIT_BO_NO_IMPLICIT,
-+                            handle: *handle,
-+                            presumed: cur_va,
-+                        });
-+                        cur_va += chunk.size;
-+                    }
++                    bos.push(DrmMsmGemSubmitBo {
++                        flags: MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE | MSM_SUBMIT_BO_NO_IMPLICIT,
++                        handle: obj.bo.handle,
++                        presumed: obj.iova,
++                    });
 +                }
 +                let mut cmds = Vec::with_capacity(nr_cmds);
 +                for i in 0..nr_cmds {
@@ -999,16 +1619,46 @@ index 0000000..c59eb00
 +                        relocs: 0,
 +                    });
 +                }
-+                // Flush CPU D-cache to DRAM for submitted BOs and small dynamic BOs (<= 2 MiB: IB2s, shaders,
-+                // descriptors, uniforms) before GPU executes. Avoid flushing hundreds of MiB of large static
-+                // textures/framebuffers on every submit (which stalls virtio-gpu controlq).
-+                for (&res_id, obj) in &c.objs {
-+                    if seen_res.contains(&res_id) || obj.size <= 2 * 1024 * 1024 {
-+                        for (_, chunk) in &obj.pieces {
-+                            dma_buf_sync(chunk.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
++                // Upload any dirty 4 KiB pages from guest RAM into shadow BOs before GPU submit.
++                // Skip non-mappable private device-local BOs and cache-idle ("idl") BOs.
++                let t_up = Instant::now();
++                let mut up_items = Vec::new();
++                let mut has_shared_surface = false;
++                for (&res_id, obj) in c.objs.iter_mut() {
++                    let is_cmd_bo = seen_res.contains(&res_id);
++                    if is_cmd_bo {
++                        obj.cache_idle = false;
++                        obj.is_cmd = true;
++                    }
++                    if obj.cache_idle {
++                        continue;
++                    }
++                    if let Some(r) = st.res.get(&res_id) {
++                        let is_surface = matches!(r.kind, ResKind::GuestSurface);
++                        let needs_sync = !obj.uploaded_once || obj.mappable || is_surface || is_cmd_bo;
++                        if needs_sync && (obj.iova != 0 || is_cmd_bo) {
++                            obj.uploaded_once = true;
++                            if is_surface {
++                                has_shared_surface = true;
++                            }
++                            up_items.push(SyncItem {
++                                bo: Arc::clone(&obj.bo),
++                                entries: Arc::clone(&r.entries),
++                                life: Arc::clone(&r.life),
++                            });
 +                        }
 +                    }
 +                }
++                if has_shared_surface {
++                    let (lock, cv) = &*self.fence_inflight;
++                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
++                    while *g > 0 {
++                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
++                    }
++                }
++                let (dirty_total, checked_total) =
++                    self.sync_pool.run(true, self.ram_host, self.ram_phys, self.ram_size, up_items);
++                let up_dt = t_up.elapsed().as_micros() as u64;
 +                let qid = if queue_id == 0 { c.default_queue } else { queue_id };
 +                let submit_flags = (flags & MSM_SUBMIT_NO_IMPLICIT) | MSM_PIPE_3D0;
 +                let mut sub = DrmMsmGemSubmit {
@@ -1021,17 +1671,40 @@ index 0000000..c59eb00
 +                    queueid: qid,
 +                    ..Default::default()
 +                };
++                let t_io = Instant::now();
 +                if let Err(e) = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_SUBMIT, &mut sub) } {
 +                    (self.log)(0, &format!("gpu: msm GEM_SUBMIT ioctl failed: err={} flags=0x{submit_flags:x} qid={qid} nr_bos={} nr_cmds={}", e.0, bos.len(), cmds.len()));
 +                    return Err(e);
 +                }
++                let io_dt = t_io.elapsed().as_micros() as u64;
 +                c.last_fence = sub.fence;
 +                c.last_queue = qid;
 +                if c.fences.len() >= 512 {
 +                    c.fences.clear();
 +                }
 +                c.fences.insert((qid, guest_fence), sub.fence);
-+                self.submits.fetch_add(1, Ordering::Relaxed);
++                self.up_us.fetch_add(up_dt, Ordering::Relaxed);
++                self.up_dirty.fetch_add(dirty_total as u64, Ordering::Relaxed);
++                self.up_checked.fetch_add(checked_total as u64, Ordering::Relaxed);
++                self.io_us.fetch_add(io_dt, Ordering::Relaxed);
++                let n = self.submits.fetch_add(1, Ordering::Relaxed) + 1;
++                if n % 64 == 0 {
++                    let u_us = self.up_us.swap(0, Ordering::Relaxed);
++                    let u_d = self.up_dirty.swap(0, Ordering::Relaxed);
++                    let u_c = self.up_checked.swap(0, Ordering::Relaxed);
++                    let i_us = self.io_us.swap(0, Ordering::Relaxed);
++                    (self.log)(
++                        1,
++                        &format!(
++                            "gpu: msm perf (64 submits, total {n}): upload={:.1}ms ({} KiB dirty / {} MiB checked), ioctl={:.1}ms, nr_bos={}",
++                            u_us as f64 / 1000.0,
++                            u_d >> 10,
++                            u_c >> 20,
++                            i_us as f64 / 1000.0,
++                            bos.len()
++                        ),
++                    );
++                }
 +                Ok(())
 +            }
 +            MSM_CCMD_SUBMITQUEUE_QUERY => {
@@ -1079,9 +1752,17 @@ index 0000000..c59eb00
 +                    if unsafe { drm_ioctl(fd, IOCTL_MSM_WAIT_FENCE, &mut wf) }.is_err() {
 +                        -libc::ETIMEDOUT
 +                    } else {
-+                        for obj in c.objs.values() {
-+                            for (_, chunk) in &obj.pieces {
-+                                dma_buf_sync(chunk.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW);
++                        if c.last_dl_fence != kernel_fence {
++                            c.last_dl_fence = kernel_fence;
++                            for (&res_id, obj) in &c.objs {
++                                if obj.iova == 0 || obj.gpu_readonly || obj.cache_idle || obj.is_cmd {
++                                    continue;
++                                }
++                                if let Some(r) = st.res.get(&res_id) {
++                                    if matches!(r.kind, ResKind::GuestSurface) || obj.mappable {
++                                        let _ = download_shadow_to_guest(&obj.bo, &r.life, self.ram_host, self.ram_phys, self.ram_size, &r.entries);
++                                    }
++                                }
 +                            }
 +                        }
 +                        0
@@ -1144,6 +1825,7 @@ index 0000000..c59eb00
 +                fences: HashMap::new(),
 +                last_fence: 0,
 +                last_queue: sq.id,
++                last_dl_fence: 0,
 +            },
 +        );
 +        Ok(())
@@ -1153,12 +1835,7 @@ index 0000000..c59eb00
 +        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
 +        if let Some(c) = st.ctx.remove(&ctx_id) {
 +            let fd = c.fd.as_raw_fd();
-+            for (_, obj) in c.objs {
-+                for (handle, _) in obj.pieces {
-+                    let mut cl = DrmGemClose { handle, pad: 0 };
-+                    let _ = unsafe { drm_ioctl(fd, IOCTL_DRM_GEM_CLOSE, &mut cl) };
-+                }
-+            }
++            drop(c.objs);
 +            for qid in c.queues {
 +                let mut id = qid;
 +                let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_SUBMITQUEUE_CLOSE, &mut id) };
@@ -1190,16 +1867,35 @@ index 0000000..c59eb00
 +    }
 +
 +    fn submit_fence(&self, ctx_id: u32, ring: u32, fence: u64) -> Result<(), Errno> {
-+        let (fd, msm_fence, queueid) = {
++        let (fd, msm_fence, queueid, downloads) = {
 +            let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
 +            let Some(c) = st.ctx.get(&ctx_id) else { return Err(Errno(libc::EINVAL)) };
-+            (Arc::clone(&c.fd), c.last_fence, c.last_queue)
++            let mut dl = Vec::new();
++            for (&res_id, obj) in &c.objs {
++                if obj.iova == 0 || obj.gpu_readonly || obj.cache_idle || obj.is_cmd {
++                    continue;
++                }
++                if let Some(r) = st.res.get(&res_id) {
++                    if matches!(r.kind, ResKind::GuestSurface) || obj.mappable {
++                        dl.push(SyncItem {
++                            bo: Arc::clone(&obj.bo),
++                            entries: Arc::clone(&r.entries),
++                            life: Arc::clone(&r.life),
++                        });
++                    }
++                }
++            }
++            (Arc::clone(&c.fd), c.last_fence, c.last_queue, dl)
 +        };
 +        if msm_fence == 0 {
 +            if let Some(retire) = self.retire.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
 +                retire(ctx_id, ring, fence);
 +            }
 +            return Ok(());
++        }
++        {
++            let (ilock, _) = &*self.fence_inflight;
++            *ilock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
 +        }
 +        let (lock, cv) = &*self.fence_q;
 +        lock.lock().unwrap_or_else(|e| e.into_inner()).push(FenceJob {
@@ -1209,6 +1905,10 @@ index 0000000..c59eb00
 +            fd,
 +            msm_fence,
 +            queueid,
++            ram_host: self.ram_host as usize,
++            ram_phys: self.ram_phys,
++            ram_size: self.ram_size,
++            downloads,
 +        });
 +        cv.notify_one();
 +        Ok(())
@@ -1238,55 +1938,44 @@ index 0000000..c59eb00
 +                le::put_u32(&mut head, SHMEM_RSP_MEM_OFFSET, SHMEM_HDR_SIZE as u32);
 +                self.pool_write(off, &head);
 +                c.shmem = Some((res, off, size.max(SHMEM_SIZE as u64)));
-+                st.res.insert(res, MsmRes { kind: ResKind::Shmem { off, size }, size, entries: Vec::new() });
++                st.res.insert(res, MsmRes { kind: ResKind::Shmem { off, size }, size, entries: Arc::from([]), life: Arc::new(RwLock::new(true)) });
 +                Ok(())
 +            }
 +            gpu3d::BLOB_HOST3D_GUEST => {
 +                let c = st.ctx.get_mut(&ctx_id).ok_or(Errno(libc::EINVAL))?;
 +                let pending = c.pending.remove(&blob_id);
-+                let chunks = gpu3d::udmabufs(self.ram_fd, self.ram_phys, self.ram_size, entries)?;
++                let gpu_readonly = pending.is_some_and(|p| (p.flags & MSM_BO_GPU_READONLY) != 0);
++                let mappable = (flags & BLOB_FLAG_MAPPABLE) != 0;
++                // Allocate writable BOs as MSM_BO_CACHED so downloads never hit slow uncached WC reads.
++                let use_cached = !gpu_readonly;
++                let bo = ShadowBo::alloc(Arc::clone(&c.fd), size, use_cached)?;
 +                let fd = c.fd.as_raw_fd();
-+                let mut pieces = Vec::with_capacity(chunks.len());
-+                for ch in chunks {
-+                    let mut ph = DrmPrimeHandle { handle: 0, flags: 0, fd: ch.fd.as_raw_fd() };
-+                    unsafe { drm_ioctl(fd, IOCTL_DRM_PRIME_FD_TO_HANDLE, &mut ph)? };
-+                    dma_buf_sync(ch.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
-+                    pieces.push((ph.handle, ch));
-+                }
 +                let mut init_iova = 0u64;
 +                if let Some(p) = pending {
 +                    if p.iova != 0 {
-+                        let mut cur_va = p.iova;
-+                        let mut ok = true;
-+                        for (handle, chunk) in &pieces {
-+                            let mut info = DrmMsmGemInfo {
-+                                handle: *handle,
-+                                info: MSM_INFO_SET_IOVA,
-+                                value: cur_va,
-+                                len: 0,
-+                                pad: 0,
-+                            };
-+                            if let Err(e) = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) } {
-+                                (self.log)(0, &format!("gpu: msm create_blob SET_IOVA failed ctx={ctx_id} res={res} iova=0x{cur_va:x} sz=0x{:x} err={}", chunk.size, e.0));
-+                                ok = false;
-+                                break;
-+                            }
-+                            cur_va += chunk.size;
-+                        }
-+                        if ok {
++                        let mut info = DrmMsmGemInfo {
++                            handle: bo.handle,
++                            info: MSM_INFO_SET_IOVA,
++                            value: p.iova,
++                            len: 0,
++                            pad: 0,
++                        };
++                        if let Err(e) = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) } {
++                            (self.log)(0, &format!("gpu: msm create_blob SET_IOVA failed ctx={ctx_id} res={res} iova=0x{:x} sz=0x{:x} err={}", p.iova, bo.alloc_size, e.0));
++                        } else {
 +                            init_iova = p.iova;
 +                        }
 +                    }
 +                }
-+                c.objs.insert(res, MsmObj { pieces, size, iova: init_iova });
-+                st.res.insert(res, MsmRes { kind: ResKind::GuestBo { ctx_id }, size, entries: entries.to_vec() });
++                c.objs.insert(res, MsmObj { bo, iova: init_iova, gpu_readonly, mappable, cache_idle: false, is_cmd: false, uploaded_once: false });
++                st.res.insert(res, MsmRes { kind: ResKind::GuestBo { ctx_id }, size, entries: Arc::from(entries), life: Arc::new(RwLock::new(true)) });
 +                Ok(())
 +            }
 +            gpu3d::BLOB_GUEST => {
 +                if flags & gpu3d::BLOB_FLAG_GUEST_HANDLE == 0 {
 +                    return Err(Errno(libc::EINVAL));
 +                }
-+                st.res.insert(res, MsmRes { kind: ResKind::GuestSurface, size, entries: entries.to_vec() });
++                st.res.insert(res, MsmRes { kind: ResKind::GuestSurface, size, entries: Arc::from(entries), life: Arc::new(RwLock::new(true)) });
 +                Ok(())
 +            }
 +            _ => Err(Errno(libc::EINVAL)),
@@ -1308,13 +1997,7 @@ index 0000000..c59eb00
 +            return Ok(());
 +        };
 +        if !attach {
-+            if let Some(obj) = c.objs.remove(&res_id) {
-+                let fd = c.fd.as_raw_fd();
-+                for (handle, _) in obj.pieces {
-+                    let mut cl = DrmGemClose { handle, pad: 0 };
-+                    let _ = unsafe { drm_ioctl(fd, IOCTL_DRM_GEM_CLOSE, &mut cl) };
-+                }
-+            }
++            c.objs.remove(&res_id);
 +            return Ok(());
 +        }
 +        if c.objs.contains_key(&res_id) {
@@ -1326,38 +2009,37 @@ index 0000000..c59eb00
 +        if r.entries.is_empty() {
 +            return Ok(());
 +        }
-+        let chunks = gpu3d::udmabufs(self.ram_fd, self.ram_phys, self.ram_size, &r.entries)?;
-+        let fd = c.fd.as_raw_fd();
-+        let mut pieces = Vec::with_capacity(chunks.len());
-+        for ch in chunks {
-+            let mut ph = DrmPrimeHandle { handle: 0, flags: 0, fd: ch.fd.as_raw_fd() };
-+            unsafe { drm_ioctl(fd, IOCTL_DRM_PRIME_FD_TO_HANDLE, &mut ph)? };
-+            pieces.push((ph.handle, ch));
-+        }
-+        c.objs.insert(res_id, MsmObj { pieces, size: r.size, iova: 0 });
++        let bo = ShadowBo::alloc(Arc::clone(&c.fd), r.size, true)?;
++        c.objs.insert(res_id, MsmObj { bo, iova: 0, gpu_readonly: false, mappable: true, cache_idle: false, is_cmd: false, uploaded_once: false });
 +        Ok(())
 +    }
 +
 +    fn unref(&self, res: u32) {
-+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
-+        if let Some(r) = st.res.remove(&res) {
-+            match r.kind {
-+                ResKind::Shmem { off, size } => {
-+                    st.pool.release(off, size.max(SHMEM_SIZE as u64));
-+                }
-+                ResKind::GuestBo { ctx_id } => {
-+                    if let Some(c) = st.ctx.get_mut(&ctx_id) {
-+                        if let Some(obj) = c.objs.remove(&res) {
-+                            let fd = c.fd.as_raw_fd();
-+                            for (handle, _) in obj.pieces {
-+                                let mut cl = DrmGemClose { handle, pad: 0 };
-+                                let _ = unsafe { drm_ioctl(fd, IOCTL_DRM_GEM_CLOSE, &mut cl) };
-+                            }
++        let life = {
++            let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(r) = st.res.remove(&res) {
++                match r.kind {
++                    ResKind::Shmem { off, size } => {
++                        st.pool.release(off, size.max(SHMEM_SIZE as u64));
++                    }
++                    ResKind::GuestBo { ctx_id } => {
++                        if let Some(c) = st.ctx.get_mut(&ctx_id) {
++                            c.objs.remove(&res);
++                        }
++                    }
++                    ResKind::GuestSurface => {
++                        for c in st.ctx.values_mut() {
++                            c.objs.remove(&res);
 +                        }
 +                    }
 +                }
-+                ResKind::GuestSurface => {}
++                Some(r.life)
++            } else {
++                None
 +            }
++        };
++        if let Some(life) = life {
++            *life.write().unwrap_or_else(|e| e.into_inner()) = false;
 +        }
 +    }
 +
@@ -1394,18 +2076,33 @@ index 0000000..c59eb00
 +        ),
 +    );
 +    let fence_q: Arc<(Mutex<Vec<FenceJob>>, Condvar)> = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
++    let fence_inflight: Arc<(Mutex<usize>, Condvar)> = Arc::new((Mutex::new(0), Condvar::new()));
++    let inflight_fence = Arc::clone(&fence_inflight);
++    let sync_pool = Arc::new(SyncPool::new());
++    let sync_pool_fence = Arc::clone(&sync_pool);
 +    let retire_slot: Arc<Mutex<Option<Retire>>> = Arc::new(Mutex::new(None));
 +    let q_clone = Arc::clone(&fence_q);
 +    let r_clone = Arc::clone(&retire_slot);
++    let ram_host_ptr = unsafe {
++        let p = libc::mmap(
++            std::ptr::null_mut(),
++            ram_size as usize,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED,
++            ram_fd,
++            0,
++        );
++        if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p as *mut u8 }
++    };
 +    let renderer = Arc::new(MsmRenderer {
 +        node: node.to_owned(),
 +        caps,
 +        capset,
 +        ram_fd,
++        ram_host: ram_host_ptr,
 +        ram_phys,
 +        ram_size,
 +        pool_host,
-+        pool_pa: _pool_pa,
 +        log,
 +        retire: retire_slot,
 +        st: Mutex::new(State {
@@ -1413,34 +2110,87 @@ index 0000000..c59eb00
 +            ctx: HashMap::new(),
 +            res: HashMap::new(),
 +        }),
++        sync_pool,
 +        fence_q,
++        fence_inflight,
 +        _waiter: std::thread::Builder::new()
 +            .name("msm-fence".into())
-+            .spawn(move || loop {
-+                let jobs = {
-+                    let (lock, cv) = &*q_clone;
-+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-+                    while g.is_empty() {
-+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
-+                    }
-+                    std::mem::take(&mut *g)
-+                };
-+                for job in jobs {
-+                    let mut wf = DrmMsmWaitFence {
-+                        fence: job.msm_fence,
-+                        flags: 0,
-+                        timeout: DrmMsmTimespec { tv_sec: 5, tv_nsec: 0 },
-+                        queueid: job.queueid,
-+                        pad: 0,
++            .spawn(move || {
++                let mut dl_jobs = 0u64;
++                let mut wait_us = 0u64;
++                let mut dl_us = 0u64;
++                let mut dl_changed = 0u64;
++                let mut dl_checked = 0u64;
++                loop {
++                    let jobs = {
++                        let (lock, cv) = &*q_clone;
++                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
++                        while g.is_empty() {
++                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
++                        }
++                        std::mem::take(&mut *g)
 +                    };
-+                    let _ = unsafe { drm_ioctl(job.fd.as_raw_fd(), IOCTL_MSM_WAIT_FENCE, &mut wf) };
-+                    if let Some(cb) = r_clone.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-+                        cb(job.ctx_id, job.ring, job.virtio_fence);
++                    for job in jobs {
++                        let tw = Instant::now();
++                        let mut wf = DrmMsmWaitFence {
++                            fence: job.msm_fence,
++                            flags: 0,
++                            timeout: DrmMsmTimespec { tv_sec: 5, tv_nsec: 0 },
++                            queueid: job.queueid,
++                            pad: 0,
++                        };
++                        let _ = unsafe { drm_ioctl(job.fd.as_raw_fd(), IOCTL_MSM_WAIT_FENCE, &mut wf) };
++                        wait_us += tw.elapsed().as_micros() as u64;
++                        let td = Instant::now();
++                        if job.ram_host != 0 && !job.downloads.is_empty() {
++                            let (ch, chk) = sync_pool_fence.run(
++                                false,
++                                job.ram_host as *mut u8,
++                                job.ram_phys,
++                                job.ram_size,
++                                job.downloads,
++                            );
++                            dl_changed += ch as u64;
++                            dl_checked += chk as u64;
++                        }
++                        {
++                            let (ilock, icv) = &*inflight_fence;
++                            let mut g = ilock.lock().unwrap_or_else(|e| e.into_inner());
++                            *g = g.saturating_sub(1);
++                            if *g == 0 {
++                                icv.notify_all();
++                            }
++                        }
++                        dl_us += td.elapsed().as_micros() as u64;
++                        dl_jobs += 1;
++                        if dl_jobs % 64 == 0 {
++                            log(
++                                1,
++                                &format!(
++                                    "gpu: msm fence (64 jobs, total {dl_jobs}): wait={:.1}ms, dl={:.1}ms ({} KiB changed / {} MiB checked)",
++                                    wait_us as f64 / 1000.0,
++                                    dl_us as f64 / 1000.0,
++                                    dl_changed >> 10,
++                                    dl_checked >> 20
++                                ),
++                            );
++                            wait_us = 0;
++                            dl_us = 0;
++                            dl_changed = 0;
++                            dl_checked = 0;
++                        }
++                        if let Some(cb) = r_clone.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
++                            cb(job.ctx_id, job.ring, job.virtio_fence);
++                        }
 +                    }
 +                }
 +            })
 +            .map_err(|e| format!("spawn msm-fence: {e}"))?,
 +        submits: AtomicU64::new(0),
++        up_us: AtomicU64::new(0),
++        up_dirty: AtomicU64::new(0),
++        up_checked: AtomicU64::new(0),
++        io_us: AtomicU64::new(0),
 +    });
 +    // Wrap Arc<MsmRenderer> in a thin Box<dyn Gpu3d>
 +    struct Wrapper(Arc<MsmRenderer>);
@@ -1479,6 +2229,140 @@ index 0000000..c59eb00
 +        assert_eq!(le::u32(&capset, cap::CONTEXT_TYPE), VIRTGPU_DRM_CONTEXT_MSM);
 +    }
 +}
+diff --git a/runtime/xnuhost/src/input.rs b/runtime/xnuhost/src/input.rs
+index 648965d..3558aab 100644
+--- a/runtime/xnuhost/src/input.rs
++++ b/runtime/xnuhost/src/input.rs
+@@ -822,5 +822,129 @@ pub fn stop() {
+     }
+ }
+ 
++/// Starts a Unix datagram socket listener at `<session>/input.sock` to receive 24-byte Wayland
++/// touch/pointer/keyboard packets from `xnu-wayland-display` and inject them into `virtio_input`.
++pub fn start_socket(dev: &InputDev, session_dir: Option<&std::path::Path>, width: u32, height: u32) {
++    let Some(dir) = session_dir else { return };
++    let path = dir.join("input.sock");
++    let _ = std::fs::remove_file(&path);
++    let sock = match std::os::unix::net::UnixDatagram::bind(&path) {
++        Ok(s) => s,
++        Err(e) => {
++            logi!("input: could not bind {}: {e}", path.display());
++            return;
++        }
++    };
++    let max_x = width.saturating_sub(1).max(1) as i32;
++    let max_y = height.saturating_sub(1).max(1) as i32;
++    virtio_input::set_abs(dev, ABS_MT_SLOT as u32, 0, 9, 0);
++    virtio_input::set_abs(dev, ABS_MT_TRACKING_ID as u32, 0, 65535, 0);
++    virtio_input::set_abs(dev, ABS_MT_POSITION_X as u32, 0, max_x, 0);
++    virtio_input::set_abs(dev, ABS_MT_POSITION_Y as u32, 0, max_y, 0);
++    let dev = dev.clone();
++    let _ = std::thread::Builder::new().name("xh-input-sock".into()).spawn(move || {
++        logi!("input: listening on {} ({}x{})", path.display(), width, height);
++        let mut buf = [0u8; 24];
++        let mut active_slots: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
++        let mut next_tid: i32 = 1;
++        let mut pointer_down = false;
++        while let Ok(n) = sock.recv(&mut buf) {
++            if n != 24 {
++                continue;
++            }
++            let kind = u16::from_le_bytes([buf[0], buf[1]]);
++            let id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
++            let x = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]).clamp(0, max_x);
++            let y = i32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]).clamp(0, max_y);
++            let value = i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
++
++            const EV_SYN: u16 = 0;
++            const SYN_REPORT: u16 = 0;
++            const BTN_TOUCH: u16 = 0x14a;
++            match kind {
++                1 => {
++                    // TouchDown
++                    let slot = (id % 10) as i32;
++                    let tid = next_tid;
++                    next_tid = if next_tid >= 65000 { 1 } else { next_tid + 1 };
++                    let was_empty = active_slots.is_empty();
++                    active_slots.insert(id, slot);
++                    virtio_input::event(&dev, EV_ABS, ABS_MT_SLOT, slot);
++                    virtio_input::event(&dev, EV_ABS, ABS_MT_TRACKING_ID, tid);
++                    virtio_input::event(&dev, EV_ABS, ABS_MT_POSITION_X, x);
++                    virtio_input::event(&dev, EV_ABS, ABS_MT_POSITION_Y, y);
++                    if was_empty {
++                        virtio_input::event(&dev, EV_KEY, BTN_TOUCH, 1);
++                    }
++                    virtio_input::event(&dev, EV_SYN, SYN_REPORT, 0);
++                }
++                2 => {
++                    // TouchMotion
++                    if let Some(&slot) = active_slots.get(&id) {
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_SLOT, slot);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_POSITION_X, x);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_POSITION_Y, y);
++                        virtio_input::event(&dev, EV_SYN, SYN_REPORT, 0);
++                    }
++                }
++                3 => {
++                    // TouchUp
++                    if let Some(slot) = active_slots.remove(&id) {
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_SLOT, slot);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_TRACKING_ID, -1);
++                        if active_slots.is_empty() {
++                            virtio_input::event(&dev, EV_KEY, BTN_TOUCH, 0);
++                        }
++                        virtio_input::event(&dev, EV_SYN, SYN_REPORT, 0);
++                    }
++                }
++                5 => {
++                    // PointerButton (treat left click as single-finger touch on slot 0)
++                    let slot = 0;
++                    if value != 0 {
++                        pointer_down = true;
++                        let tid = next_tid;
++                        next_tid = if next_tid >= 65000 { 1 } else { next_tid + 1 };
++                        let was_empty = active_slots.is_empty();
++                        active_slots.insert(u32::MAX, slot);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_SLOT, slot);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_TRACKING_ID, tid);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_POSITION_X, x);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_POSITION_Y, y);
++                        if was_empty {
++                            virtio_input::event(&dev, EV_KEY, BTN_TOUCH, 1);
++                        }
++                        virtio_input::event(&dev, EV_SYN, SYN_REPORT, 0);
++                    } else if pointer_down {
++                        pointer_down = false;
++                        active_slots.remove(&u32::MAX);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_SLOT, slot);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_TRACKING_ID, -1);
++                        if active_slots.is_empty() {
++                            virtio_input::event(&dev, EV_KEY, BTN_TOUCH, 0);
++                        }
++                        virtio_input::event(&dev, EV_SYN, SYN_REPORT, 0);
++                    }
++                }
++                4 => {
++                    // PointerMove while button held
++                    if pointer_down {
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_SLOT, 0);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_POSITION_X, x);
++                        virtio_input::event(&dev, EV_ABS, ABS_MT_POSITION_Y, y);
++                        virtio_input::event(&dev, EV_SYN, SYN_REPORT, 0);
++                    }
++                }
++                7 => {
++                    // Key
++                    virtio_input::event(&dev, EV_KEY, id as u16, value);
++                    virtio_input::event(&dev, EV_SYN, SYN_REPORT, 0);
++                }
++                _ => {}
++            }
++        }
++    });
++}
++
+ #[cfg(test)]
+ mod tests;
 diff --git a/runtime/xnuhost/src/lib.rs b/runtime/xnuhost/src/lib.rs
 index afcb8a9..591ffb8 100644
 --- a/runtime/xnuhost/src/lib.rs
@@ -1493,7 +2377,7 @@ index afcb8a9..591ffb8 100644
  pub mod hostcalls;
  /// The host's memory in full: the breakdown lines (docs/booter.md 2.2).
 diff --git a/runtime/xnuhost/src/session/board.rs b/runtime/xnuhost/src/session/board.rs
-index a81c66b..f6b29da 100644
+index a81c66b..54145c4 100644
 --- a/runtime/xnuhost/src/session/board.rs
 +++ b/runtime/xnuhost/src/session/board.rs
 @@ -695,7 +695,14 @@ impl Session {
@@ -1512,6 +2396,15 @@ index a81c66b..f6b29da 100644
                          Ok(g) => gpu = Some(g),
                          Err(why) if config.gpu == Gpu::ThreeD => {
                              loge!("gpu: no 3D: {}", why);
+@@ -826,6 +833,8 @@ impl Session {
+         }
+         let script_pen_dev = pen_dev.as_ref().filter(|_| !self.pen_ic);
+         input_script::start(&input_dev, script_pen_dev).map_err(|_| BootFailed)?;
++        let sess_path = (!config.session.is_empty()).then(|| std::path::Path::new(config.session.as_str()));
++        input::start_socket(&input_dev, sess_path, fb_width, fb_height);
+ 
+         let mut machine = Machine::default();
+         if config.memory_class != xm::MemoryClass::Off
 diff --git a/runtime/xnuhost/src/task.rs b/runtime/xnuhost/src/task.rs
 index 31b3797..ecef343 100644
 --- a/runtime/xnuhost/src/task.rs

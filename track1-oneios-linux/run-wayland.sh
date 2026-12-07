@@ -23,19 +23,21 @@ if [ ! -d "$IMAGE_DIR" ]; then
   exit 1
 fi
 
-rm -f "$WORK_DIR/session/display.sock"
+rm -f "$WORK_DIR/session/display.sock" "$WORK_DIR/session/input.sock"
 
 cleanup() {
-  if [ -n "${DISP_PID:-}" ]; then
-    kill "$DISP_PID" 2>/dev/null || true
+  if [ -n "${XNU_PID:-}" ]; then
+    kill -TERM "$XNU_PID" 2>/dev/null || true
+    wait "$XNU_PID" 2>/dev/null || true
   fi
+  if [ -n "${DISP_PID:-}" ]; then
+    kill -TERM "$DISP_PID" 2>/dev/null || true
+  fi
+  rm -f "$WORK_DIR/session/display.sock" "$WORK_DIR/session/input.sock"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
-"$WAYLAND_DISP" --proto oneios --socket "$WORK_DIR/session/display.sock" --width 1524 --height 1016 --hz 120 &
-DISP_PID=$!
-
-exec "$XNUHOST" \
+"$XNUHOST" \
   --image "$IMAGE_DIR" \
   --data "$WORK_DIR/data" \
   --session "$WORK_DIR/session" \
@@ -44,4 +46,11 @@ exec "$XNUHOST" \
   --config "$CONF" \
   --no-input \
   --gpu "${ONEIOS_GPU:-3d}" \
-  ${ONEIOS_EXTRA_ARGS:-}
+  ${ONEIOS_EXTRA_ARGS:-} &
+XNU_PID=$!
+
+"$WAYLAND_DISP" --proto oneios --socket "$WORK_DIR/session/display.sock" --input-socket "$WORK_DIR/session/input.sock" --width 780 --height 1688 --window-width 340 --window-height 736 --buffer-scale 2 --floating --hz 60 &
+DISP_PID=$!
+
+# Exit cleanly as soon as either the Wayland window closes or xnuhost exits.
+wait -n "$XNU_PID" "$DISP_PID" 2>/dev/null || true

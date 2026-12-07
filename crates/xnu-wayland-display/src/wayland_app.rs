@@ -24,17 +24,47 @@ use smithay_client_toolkit::{
     },
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
+use std::os::fd::{BorrowedFd, RawFd};
 use std::sync::{Arc, Mutex};
 use wayland_client::{
+    delegate_noop,
     globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch},
+    protocol::{wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch},
     Connection, QueueHandle,
 };
+use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
 pub trait FrameSource: Send {
     /// Fill `dst` (width * height * 4 bytes, XRGB8888 / BGRX8888 little-endian) with the next frame.
     /// Returns `true` if `dst` was updated and should be committed.
     fn fill_frame(&mut self, width: u32, height: u32, stride: u32, dst: &mut [u8]) -> bool;
+
+    /// Optional zero-copy backing memfd: `(fd, byte_len, src_w, src_h, src_stride)`.
+    fn direct_shm(&self) -> Option<(RawFd, usize, u32, u32, u32)> {
+        None
+    }
+
+    /// Poll whether a new frame arrived in the zero-copy backing memfd.
+    fn poll_dirty(&mut self) -> bool {
+        false
+    }
+}
+
+pub fn fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (dst_w, dst_h, 0, 0);
+    }
+    if (dst_w as u64) * (src_h as u64) <= (dst_h as u64) * (src_w as u64) {
+        let draw_w = dst_w;
+        let draw_h = ((dst_w as u64 * src_h as u64) / src_w as u64) as u32;
+        let off_y = (dst_h.saturating_sub(draw_h)) / 2;
+        (draw_w, draw_h, 0, off_y)
+    } else {
+        let draw_h = dst_h;
+        let draw_w = ((dst_h as u64 * src_w as u64) / src_h as u64) as u32;
+        let off_x = (dst_w.saturating_sub(draw_w)) / 2;
+        (draw_w, draw_h, off_x, 0)
+    }
 }
 
 pub type InputSink = Arc<Mutex<Box<dyn FnMut(InputEvent) + Send>>>;
@@ -45,9 +75,18 @@ struct App {
     output_state: OutputState,
     shm: Shm,
     pool: SlotPool,
+    _viewporter: Option<WpViewporter>,
+    viewport: Option<WpViewport>,
+    _direct_pool: Option<wl_shm_pool::WlShmPool>,
+    direct_buf: Option<wl_buffer::WlBuffer>,
+    direct_size: (u32, u32),
+    direct_presented: bool,
     window: Window,
     width: u32,
     height: u32,
+    src_width: u32,
+    src_height: u32,
+    buffer_scale: u32,
     configured: bool,
     exit: bool,
     frame_pending: bool,
@@ -61,6 +100,24 @@ impl App {
         if !self.configured || self.exit {
             return;
         }
+        let surface = self.window.wl_surface();
+        if let (Some(direct_buf), Some(viewport)) = (&self.direct_buf, &self.viewport) {
+            let scale = self.buffer_scale.max(1);
+            let logical_w = (self.width / scale).max(1);
+            let logical_h = (self.height / scale).max(1);
+            viewport.set_destination(logical_w as i32, logical_h as i32);
+            let updated = self.source.poll_dirty() || !self.direct_presented;
+            if updated {
+                surface.attach(Some(direct_buf), 0, 0);
+                surface.damage_buffer(0, 0, self.direct_size.0 as i32, self.direct_size.1 as i32);
+                self.direct_presented = true;
+            }
+            surface.frame(qh, surface.clone());
+            surface.commit();
+            self.frame_pending = true;
+            return;
+        }
+
         let stride = self.width * 4;
         let needed = (stride * self.height) as usize;
         if self.pool.len() < needed * 2 {
@@ -81,17 +138,36 @@ impl App {
         };
 
         let updated = self.source.fill_frame(self.width, self.height, stride, canvas);
-        let surface = self.window.wl_surface();
+        surface.set_buffer_scale(self.buffer_scale as i32);
         if updated {
             surface.damage_buffer(0, 0, self.width as i32, self.height as i32);
+            let _ = buffer.attach_to(surface);
         }
         surface.frame(qh, surface.clone());
-        let _ = buffer.attach_to(surface);
         surface.commit();
         self.frame_pending = true;
     }
 
-    fn emit_input(&self, ev: InputEvent) {
+    fn emit_input(&self, mut ev: InputEvent) {
+        match ev.kind {
+            InputKind::TouchDown
+            | InputKind::TouchMotion
+            | InputKind::TouchUp
+            | InputKind::PointerMove
+            | InputKind::PointerButton => {
+                let s = self.buffer_scale.max(1) as i32;
+                let bx = ev.x * s;
+                let by = ev.y * s;
+                let (draw_w, draw_h, off_x, off_y) = fit_rect(self.src_width, self.src_height, self.width, self.height);
+                if draw_w > 0 && draw_h > 0 {
+                    let rx = (bx - off_x as i32).clamp(0, draw_w as i32 - 1);
+                    let ry = (by - off_y as i32).clamp(0, draw_h as i32 - 1);
+                    ev.x = ((rx as i64 * self.src_width as i64) / draw_w as i64) as i32;
+                    ev.y = ((ry as i64 * self.src_height as i64) / draw_h as i64) as i32;
+                }
+            }
+            _ => {}
+        }
         if let Some(sink) = &self.input_sink {
             if let Ok(mut f) = sink.lock() {
                 f(ev);
@@ -172,8 +248,9 @@ impl WindowHandler for App {
         _serial: u32,
     ) {
         if let (Some(w), Some(h)) = configure.new_size {
-            self.width = w.get().max(64);
-            self.height = h.get().max(64);
+            let s = self.buffer_scale.max(1);
+            self.width = (w.get() * s).max(64);
+            self.height = (h.get() * s).max(64);
         }
         let first = !self.configured;
         self.configured = true;
@@ -464,6 +541,10 @@ delegate_touch!(App);
 delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
 delegate_registry!(App);
+delegate_noop!(App: ignore WpViewporter);
+delegate_noop!(App: ignore WpViewport);
+delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(App: ignore wl_buffer::WlBuffer);
 
 impl ProvidesRegistryState for App {
     fn registry(&mut self) -> &mut RegistryState {
@@ -472,10 +553,15 @@ impl ProvidesRegistryState for App {
     registry_handlers![OutputState, SeatState];
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_wayland_window(
     title: &str,
     width: u32,
     height: u32,
+    src_width: u32,
+    src_height: u32,
+    buffer_scale: u32,
+    floating: bool,
     fullscreen: bool,
     source: Box<dyn FrameSource>,
     input_sink: Option<InputSink>,
@@ -494,7 +580,31 @@ pub fn run_wayland_window(
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title(title);
     window.set_app_id("org.xnu_userspaces.display");
-    window.set_min_size(Some((320, 240)));
+    let scale = buffer_scale.max(1);
+    let logical_w = (width / scale).max(64);
+    let logical_h = (height / scale).max(64);
+
+    let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+    let (viewport, direct_pool, direct_buf, direct_size) = if let (Some(vp), Some((fd, mem_len, sw, sh, sstride))) =
+        (&viewporter, source.direct_shm())
+    {
+        let v = vp.get_viewport(window.wl_surface(), &qh, ());
+        let dp = shm
+            .wl_shm()
+            .create_pool(unsafe { BorrowedFd::borrow_raw(fd) }, mem_len as i32, &qh, ());
+        let db = dp.create_buffer(0, sw as i32, sh as i32, sstride as i32, wl_shm::Format::Xrgb8888, &qh, ());
+        eprintln!(
+            "xnu-wayland-display: zero-copy shm + wp_viewporter active ({sw}x{sh} -> {logical_w}x{logical_h} logical)"
+        );
+        (Some(v), Some(dp), Some(db), (sw, sh))
+    } else {
+        (None, None, None, (0, 0))
+    };
+
+    window.set_min_size(Some((logical_w, logical_h)));
+    if floating || scale > 1 {
+        window.set_max_size(Some((logical_w, logical_h)));
+    }
     if fullscreen {
         window.set_fullscreen(None);
     }
@@ -506,9 +616,18 @@ pub fn run_wayland_window(
         output_state: OutputState::new(&globals, &qh),
         shm,
         pool,
+        _viewporter: viewporter,
+        viewport,
+        _direct_pool: direct_pool,
+        direct_buf,
+        direct_size,
+        direct_presented: false,
         window,
         width,
         height,
+        src_width,
+        src_height,
+        buffer_scale: scale,
         configured: false,
         exit: false,
         frame_pending: false,

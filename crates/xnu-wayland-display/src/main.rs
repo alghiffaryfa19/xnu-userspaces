@@ -42,6 +42,7 @@ impl FrameSource for PatternSource {
 
 struct OneIosSource {
     sock: std::os::fd::OwnedFd,
+    memfd: std::os::fd::OwnedFd,
     hello: Hello,
     mem_ptr: *const u8,
     mem_len: usize,
@@ -103,6 +104,7 @@ impl OneIosSource {
         );
         Ok(Self {
             sock,
+            memfd,
             hello,
             mem_ptr: ptr as *const u8,
             mem_len,
@@ -111,6 +113,26 @@ impl OneIosSource {
 }
 
 impl FrameSource for OneIosSource {
+    fn direct_shm(&self) -> Option<(std::os::fd::RawFd, usize, u32, u32, u32)> {
+        Some((
+            self.memfd.as_raw_fd(),
+            self.mem_len,
+            self.hello.width,
+            self.hello.height,
+            self.hello.stride,
+        ))
+    }
+
+    fn poll_dirty(&mut self) -> bool {
+        let mut dirty = false;
+        while let Ok(Some((msg, _))) = recv_msg_with_fds(self.sock.as_raw_fd(), true) {
+            if msg.magic == *b"XHDF" {
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
     fn fill_frame(&mut self, width: u32, height: u32, dst_stride: u32, dst: &mut [u8]) -> bool {
         let mut dirty = false;
         while let Ok(Some((msg, _))) = recv_msg_with_fds(self.sock.as_raw_fd(), true) {
@@ -121,16 +143,47 @@ impl FrameSource for OneIosSource {
         if !dirty {
             return false;
         }
-        let copy_w = width.min(self.hello.width) as usize;
-        let copy_h = height.min(self.hello.height) as usize;
+        let src_w = self.hello.width as usize;
+        let src_h = self.hello.height as usize;
+        let dst_w = width as usize;
+        let dst_h = height as usize;
         let src_stride = self.hello.stride as usize;
+        let dst_stride_u = dst_stride as usize;
         let src_slice = unsafe { std::slice::from_raw_parts(self.mem_ptr, self.mem_len) };
-        for y in 0..copy_h {
-            let s = y * src_stride;
-            let d = y * dst_stride as usize;
-            let row_bytes = copy_w * 4;
-            if s + row_bytes <= src_slice.len() && d + row_bytes <= dst.len() {
-                dst[d..d + row_bytes].copy_from_slice(&src_slice[s..s + row_bytes]);
+
+        if src_w == dst_w && src_h == dst_h {
+            let row_bytes = src_w * 4;
+            for y in 0..dst_h {
+                let s = y * src_stride;
+                let d = y * dst_stride_u;
+                if s + row_bytes <= src_slice.len() && d + row_bytes <= dst.len() {
+                    dst[d..d + row_bytes].copy_from_slice(&src_slice[s..s + row_bytes]);
+                }
+            }
+            return true;
+        }
+
+        // Aspect-preserving fit inside (dst_w, dst_h) so the entire iOS screen (including the bottom bar) is always visible.
+        let (draw_w, draw_h, off_x, off_y) = wayland_app::fit_rect(src_w as u32, src_h as u32, width, height);
+        let (draw_w, draw_h, off_x, off_y) = (draw_w as usize, draw_h as usize, off_x as usize, off_y as usize);
+        dst.fill(0);
+        if draw_w == 0 || draw_h == 0 {
+            return true;
+        }
+        for dy in 0..draw_h {
+            let sy = (dy * src_h) / draw_h;
+            let src_row_off = sy * src_stride;
+            let dst_row_off = (off_y + dy) * dst_stride_u + off_x * 4;
+            if src_row_off + src_w * 4 > src_slice.len() || dst_row_off + draw_w * 4 > dst.len() {
+                continue;
+            }
+            let src_row = &src_slice[src_row_off..src_row_off + src_w * 4];
+            let dst_row = &mut dst[dst_row_off..dst_row_off + draw_w * 4];
+            for dx in 0..draw_w {
+                let sx = (dx * src_w) / draw_w;
+                let si = sx * 4;
+                let di = dx * 4;
+                dst_row[di..di + 4].copy_from_slice(&src_row[si..si + 4]);
             }
         }
         true
@@ -147,11 +200,16 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut width = 1524u32;
     let mut height = 1016u32;
+    let mut win_width: Option<u32> = None;
+    let mut win_height: Option<u32> = None;
     let mut hz = 120u32;
+    let mut buffer_scale = 1u32;
+    let mut floating = false;
     let mut fullscreen = false;
     let mut self_test = false;
     let mut proto: Option<String> = None;
     let mut socket_path: Option<PathBuf> = None;
+    let mut input_socket_path: Option<PathBuf> = None;
     let mut max_seconds: Option<u64> = None;
     let mut log_input = false;
 
@@ -160,6 +218,7 @@ fn main() {
         match args[i].as_str() {
             "--self-test-pattern" => self_test = true,
             "--fullscreen" => fullscreen = true,
+            "--floating" => floating = true,
             "--log-input" => log_input = true,
             "--width" => {
                 i += 1;
@@ -169,9 +228,21 @@ fn main() {
                 i += 1;
                 height = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(height);
             }
+            "--window-width" => {
+                i += 1;
+                win_width = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--window-height" => {
+                i += 1;
+                win_height = args.get(i).and_then(|s| s.parse().ok());
+            }
             "--hz" => {
                 i += 1;
                 hz = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(hz);
+            }
+            "--buffer-scale" => {
+                i += 1;
+                buffer_scale = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(buffer_scale);
             }
             "--seconds" => {
                 i += 1;
@@ -184,6 +255,10 @@ fn main() {
             "--socket" => {
                 i += 1;
                 socket_path = args.get(i).map(PathBuf::from);
+            }
+            "--input-socket" => {
+                i += 1;
+                input_socket_path = args.get(i).map(PathBuf::from);
             }
             "-h" | "--help" => {
                 print_usage();
@@ -208,7 +283,17 @@ fn main() {
         std::process::exit(2);
     };
 
-    let input_sink: Option<InputSink> = if log_input {
+    let input_sink: Option<InputSink> = if let Some(in_path) = input_socket_path {
+        let dgram = std::os::unix::net::UnixDatagram::unbound().ok();
+        Some(Arc::new(Mutex::new(Box::new(move |ev: InputEvent| {
+            if log_input {
+                eprintln!("input: {:?}", ev);
+            }
+            if let Some(ref s) = dgram {
+                let _ = s.send_to(&ev.to_bytes(), &in_path);
+            }
+        }))))
+    } else if log_input {
         Some(Arc::new(Mutex::new(Box::new(|ev: InputEvent| {
             eprintln!("input: {:?}", ev);
         }))))
@@ -216,7 +301,9 @@ fn main() {
         None
     };
 
-    if let Err(e) = run_wayland_window("XNU Display", width, height, fullscreen, source, input_sink, max_seconds) {
+    let buf_w = win_width.map(|w| w * buffer_scale.max(1)).unwrap_or(width);
+    let buf_h = win_height.map(|h| h * buffer_scale.max(1)).unwrap_or(height);
+    if let Err(e) = run_wayland_window("XNU Display", buf_w, buf_h, width, height, buffer_scale, floating, fullscreen, source, input_sink, max_seconds) {
         eprintln!("xnu-wayland-display error: {e}");
         std::process::exit(1);
     }
