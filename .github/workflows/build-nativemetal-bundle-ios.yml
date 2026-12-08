@@ -281,6 +281,7 @@ jobs:
             -o "$BUNDLE/NativeAdrenoMetal"
 
           cp track1-oneios-linux/nativemetal-ios/Info.plist "$BUNDLE/Info.plist"
+          python3 track1-oneios-linux/nativemetal-ios/patch-pac-macho.py "$BUNDLE/NativeAdrenoMetal"
           codesign -f -s - --pagesize 4096 --identifier com.unixnu.nativeadrenometal "$BUNDLE/NativeAdrenoMetal"
 
           echo "=== Mach-O verification ==="

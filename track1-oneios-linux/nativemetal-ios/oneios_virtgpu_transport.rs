@@ -67,15 +67,15 @@ pub mod iokit {
     const DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE: u32 = 0x4004_644b;
 
     const MSM_PIPE_3D0: u32 = 1;
-    const MSM_PARAM_CHIP_ID: u32 = 0x01;
     const MSM_PARAM_GMEM_SIZE: u32 = 0x02;
+    const MSM_PARAM_CHIP_ID: u32 = 0x03;
     const MSM_PARAM_GMEM_BASE: u32 = 0x06;
     const MSM_PARAM_FAULTS: u32 = 0x09;
-    const MSM_PARAM_HIGHEST_BANK_BIT: u32 = 0x0a;
-    const MSM_PARAM_UBWC_SWIZZLE: u32 = 0x0c;
-    const MSM_PARAM_MACROTILE_MODE: u32 = 0x0d;
     const MSM_PARAM_VA_START: u32 = 0x0e;
     const MSM_PARAM_VA_SIZE: u32 = 0x0f;
+    const MSM_PARAM_HIGHEST_BANK_BIT: u32 = 0x10;
+    const MSM_PARAM_UBWC_SWIZZLE: u32 = 0x12;
+    const MSM_PARAM_MACROTILE_MODE: u32 = 0x13;
 
     const MSM_BO_GPU_READONLY: u32 = 0x0000_0002;
     const MSM_BO_CACHED_COHERENT: u32 = 0x0008_0000;

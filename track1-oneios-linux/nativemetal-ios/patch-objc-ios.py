@@ -32,6 +32,10 @@ replacements = [
         "((MTLResourceOptions)(1UL << 4))",
     ),
     (
+        'strcmp(prog, "WindowServer") == 0',
+        '(strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0)',
+    ),
+    (
         """    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
         stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
     NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
