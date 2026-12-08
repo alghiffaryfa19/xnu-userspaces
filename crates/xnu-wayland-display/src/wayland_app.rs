@@ -24,6 +24,7 @@ use smithay_client_toolkit::{
     },
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
+use std::collections::HashSet;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::sync::{Arc, Mutex};
 use wayland_client::{
@@ -93,6 +94,8 @@ struct App {
     source: Box<dyn FrameSource>,
     input_sink: Option<InputSink>,
     pointer_pos: (i32, i32),
+    pointer_pressed: Option<u32>,
+    active_touches: HashSet<i32>,
 }
 
 impl App {
@@ -401,24 +404,43 @@ impl PointerHandler for App {
                     value: 0,
                     extra: 0,
                 }),
-                PointerEventKind::Press { button, .. } => self.emit_input(InputEvent {
-                    kind: InputKind::PointerButton,
-                    flags: 1,
-                    id: button,
-                    x: px,
-                    y: py,
-                    value: 1,
-                    extra: 0,
-                }),
-                PointerEventKind::Release { button, .. } => self.emit_input(InputEvent {
-                    kind: InputKind::PointerButton,
-                    flags: 0,
-                    id: button,
-                    x: px,
-                    y: py,
-                    value: 0,
-                    extra: 0,
-                }),
+                PointerEventKind::Press { button, .. } => {
+                    self.pointer_pressed = Some(button);
+                    self.emit_input(InputEvent {
+                        kind: InputKind::PointerButton,
+                        flags: 1,
+                        id: button,
+                        x: px,
+                        y: py,
+                        value: 1,
+                        extra: 0,
+                    });
+                }
+                PointerEventKind::Release { button, .. } => {
+                    self.pointer_pressed = None;
+                    self.emit_input(InputEvent {
+                        kind: InputKind::PointerButton,
+                        flags: 0,
+                        id: button,
+                        x: px,
+                        y: py,
+                        value: 0,
+                        extra: 0,
+                    });
+                }
+                PointerEventKind::Leave { .. } => {
+                    if let Some(button) = self.pointer_pressed.take() {
+                        self.emit_input(InputEvent {
+                            kind: InputKind::PointerButton,
+                            flags: 0,
+                            id: button,
+                            x: px,
+                            y: py,
+                            value: 0,
+                            extra: 0,
+                        });
+                    }
+                }
                 PointerEventKind::Axis { vertical, horizontal, .. } => {
                     let dy = (vertical.absolute * 10.0) as i32;
                     let dx = (horizontal.absolute * 10.0) as i32;
@@ -450,6 +472,7 @@ impl TouchHandler for App {
         id: i32,
         position: (f64, f64),
     ) {
+        self.active_touches.insert(id);
         self.emit_input(InputEvent {
             kind: InputKind::TouchDown,
             flags: 0,
@@ -470,6 +493,7 @@ impl TouchHandler for App {
         _time: u32,
         id: i32,
     ) {
+        self.active_touches.remove(&id);
         self.emit_input(InputEvent {
             kind: InputKind::TouchUp,
             flags: 0,
@@ -522,7 +546,20 @@ impl TouchHandler for App {
     ) {
     }
 
-    fn cancel(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch) {}
+    fn cancel(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch) {
+        let ids: Vec<i32> = self.active_touches.drain().collect();
+        for id in ids {
+            self.emit_input(InputEvent {
+                kind: InputKind::TouchUp,
+                flags: 0,
+                id: id as u32,
+                x: 0,
+                y: 0,
+                value: 0,
+                extra: 0,
+            });
+        }
+    }
 }
 
 impl ShmHandler for App {
@@ -634,6 +671,8 @@ pub fn run_wayland_window(
         source,
         input_sink,
         pointer_pos: (0, 0),
+        pointer_pressed: None,
+        active_touches: HashSet::new(),
     };
 
     let start = std::time::Instant::now();

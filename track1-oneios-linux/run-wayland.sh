@@ -51,7 +51,7 @@ trap cleanup EXIT INT TERM
   ${ONEIOS_EXTRA_ARGS:-} > >(tee -a "$LOG_FILE") 2>&1 &
 XNU_PID=$!
 
-"$WAYLAND_DISP" --proto oneios --socket "$WORK_DIR/session/display.sock" --input-socket "$WORK_DIR/session/input.sock" --width 780 --height 1688 --window-width 340 --window-height 736 --buffer-scale 2 --floating --hz 60 > >(tee -a "$LOG_FILE") 2>&1 &
+"$WAYLAND_DISP" --proto oneios --socket "$WORK_DIR/session/display.sock" --input-socket "$WORK_DIR/session/input.sock" --width 780 --height 1688 --window-width 340 --window-height 736 --buffer-scale 2 --floating --hz "${ONEIOS_HZ:-60}" > >(tee -a "$LOG_FILE") 2>&1 &
 DISP_PID=$!
 
 # Exit cleanly as soon as either the Wayland window closes or xnuhost exits.

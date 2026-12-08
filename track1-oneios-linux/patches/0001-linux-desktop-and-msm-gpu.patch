@@ -187,10 +187,10 @@ index a47f20d..f60a4b3 100644
  // Galaxy S24 Ultra), so a blob becomes as many udmabufs ("chunks") as it needs, in the blob's order: a chunk ends where
 diff --git a/runtime/xnuhost/src/gpu3d_msm.rs b/runtime/xnuhost/src/gpu3d_msm.rs
 new file mode 100644
-index 0000000..5c4def9
+index 0000000..1ef95eb
 --- /dev/null
 +++ b/runtime/xnuhost/src/gpu3d_msm.rs
-@@ -0,0 +1,2082 @@
+@@ -0,0 +1,2101 @@
 +// SPDX-License-Identifier: MIT
 +//! virtio-gpu 3D on mainline Linux `drm/msm` (`/dev/dri/renderD128`):
 +//! serves the `virgl_renderer` `msm` native context protocol directly on top of
@@ -1292,9 +1292,11 @@ index 0000000..5c4def9
 +        fd: RawFd,
 +        handle: u32,
 +        iova: u64,
++        alloc_size: usize,
 +        last_fence: u32,
 +        last_queue: u32,
 +        stale_unmaps: &mut Vec<u32>,
++        objs: &mut HashMap<u32, MsmObj>,
 +    ) -> Result<(), Errno> {
 +        let mut info = DrmMsmGemInfo {
 +            handle,
@@ -1316,6 +1318,23 @@ index 0000000..5c4def9
 +                        pad: 0,
 +                    };
 +                    let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut unmap) };
++                }
++                let end = iova.saturating_add(alloc_size as u64);
++                for obj in objs.values_mut() {
++                    if obj.iova != 0 && obj.bo.handle != handle {
++                        let oend = obj.iova.saturating_add(obj.bo.alloc_size as u64);
++                        if obj.iova < end && iova < oend {
++                            let mut unmap = DrmMsmGemInfo {
++                                handle: obj.bo.handle,
++                                info: MSM_INFO_SET_IOVA,
++                                value: 0,
++                                len: 0,
++                                pad: 0,
++                            };
++                            let _ = unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut unmap) };
++                            obj.iova = 0;
++                        }
++                    }
 +                }
 +                unsafe { drm_ioctl(fd, IOCTL_MSM_GEM_INFO, &mut info) }
 +            }
@@ -1501,7 +1520,7 @@ index 0000000..5c4def9
 +                        let last_queue = c.last_queue;
 +                        let handle = obj.bo.handle;
 +                        let alloc_sz = obj.bo.alloc_size;
-+                        if let Err(e) = self.set_iova_retry(fd, handle, iova, last_fence, last_queue, &mut c.stale_unmaps) {
++                        if let Err(e) = self.set_iova_retry(fd, handle, iova, alloc_sz, last_fence, last_queue, &mut c.stale_unmaps, &mut c.objs) {
 +                            (self.log)(0, &format!("gpu: msm SET_IOVA failed ctx={ctx_id} res={res_id} iova=0x{iova:x} sz=0x{alloc_sz:x} err={}", e.0));
 +                            return Err(e);
 +                        }
@@ -2004,7 +2023,7 @@ index 0000000..5c4def9
 +                    if p.iova != 0 {
 +                        let last_fence = c.last_fence;
 +                        let last_queue = c.last_queue;
-+                        if let Err(e) = self.set_iova_retry(fd, bo.handle, p.iova, last_fence, last_queue, &mut c.stale_unmaps) {
++                        if let Err(e) = self.set_iova_retry(fd, bo.handle, p.iova, bo.alloc_size, last_fence, last_queue, &mut c.stale_unmaps, &mut c.objs) {
 +                            (self.log)(0, &format!("gpu: msm create_blob SET_IOVA failed ctx={ctx_id} res={res} iova=0x{:x} sz=0x{:x} err={}", p.iova, bo.alloc_size, e.0));
 +                        } else {
 +                            init_iova = p.iova;
@@ -2179,7 +2198,7 @@ index 0000000..5c4def9
 +                        let mut wf = DrmMsmWaitFence {
 +                            fence: job.msm_fence,
 +                            flags: 0,
-+                            timeout: DrmMsmTimespec { tv_sec: 5, tv_nsec: 0 },
++                            timeout: DrmMsmTimespec { tv_sec: 1, tv_nsec: 0 },
 +                            queueid: job.queueid,
 +                            pad: 0,
 +                        };

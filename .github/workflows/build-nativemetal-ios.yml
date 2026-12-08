@@ -1,0 +1,138 @@
+name: Build NativeMetal for iOS (Stage 1 - macos-26)
+
+on:
+  workflow_dispatch:
+    inputs:
+      nativemetal_ref:
+        description: "UniXNU/NativeMetal git branch, tag, or commit SHA"
+        required: false
+        default: "main"
+      ios_min_version:
+        description: "Minimum iOS deployment target"
+        required: false
+        default: "17.0"
+
+jobs:
+  build-ios-stage1:
+    runs-on: macos-26
+    steps:
+      - name: Checkout xnu-userspaces
+        uses: actions/checkout@v4
+
+      - name: Checkout UniXNU/NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ github.event.inputs.nativemetal_ref || 'main' }}
+          path: native-metal
+
+      - name: Inspect Xcode & iOS SDK toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos clang++ --version
+
+      - name: Install Rust stable + aarch64-apple-ios target
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          rustc --version
+          cargo --version
+
+      - name: Verify NativeMetal schemas & host unit tests
+        working-directory: native-metal
+        run: |
+          python3 tools/verify_schemas.py
+          cargo test -p metal-plan --locked
+          python3 tools/run_cpp_tests.py || echo "::warning::Some host C++ tests require Linux/Mesa tools; continuing iOS cross-build"
+
+      - name: Cross-compile Rust metal-plan & schema for aarch64-apple-ios
+        working-directory: native-metal
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: ${{ github.event.inputs.ios_min_version || '17.0' }}
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export SDKROOT="$SDK_PATH"
+          cargo build --release --target aarch64-apple-ios -p metal-plan --locked
+          mkdir -p ../stage1-out/ios-arm64
+          cp target/aarch64-apple-ios/release/libmetal_plan.rlib ../stage1-out/ios-arm64/ || true
+          ls -la target/aarch64-apple-ios/release/
+
+      - name: Probe Rust native-metal-v2-ffi for aarch64-apple-ios
+        working-directory: native-metal
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: ${{ github.event.inputs.ios_min_version || '17.0' }}
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export SDKROOT="$SDK_PATH"
+          mkdir -p ../stage1-out/reports
+          if cargo build --release --target aarch64-apple-ios -p native-metal-v2-ffi --locked > ../stage1-out/reports/ffi-ios-build.log 2>&1; then
+            echo "native-metal-v2-ffi built cleanly for aarch64-apple-ios"
+            cp target/aarch64-apple-ios/release/libnative_metal_v2_ffi.* ../stage1-out/ios-arm64/ || true
+          else
+            echo "::warning::native-metal-v2-ffi needs backend-oneios-virtio (expected for Stage 2); see ffi-ios-build.log"
+            tail -n 60 ../stage1-out/reports/ffi-ios-build.log
+          fi
+
+      - name: Cross-compile C++ pm4-a740 & compiler-shim for iOS (arm64 & arm64e)
+        working-directory: native-metal
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CXX="$(xcrun --sdk iphoneos -f clang++)"
+          AR="$(xcrun --sdk iphoneos -f ar)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+          mkdir -p ../stage1-out/obj-pm4 ../stage1-out/ios-arm64 ../stage1-out/reports
+
+          PM4_SRCS=(cpp/pm4-a740/src/*.cpp)
+          echo "Compiling ${#PM4_SRCS[@]} pm4-a740 sources for arm64e-apple-ios..."
+          for src in "${PM4_SRCS[@]}"; do
+            obj="../stage1-out/obj-pm4/$(basename "${src%.cpp}").o"
+            "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+              -Icpp/pm4-a740/include -Icpp/pm4-a740/third_party -Ischema/c \
+              -c "$src" -o "$obj"
+          done
+          "$AR" rcs ../stage1-out/ios-arm64/libpm4_a740_ios_arm64e.a ../stage1-out/obj-pm4/*.o
+          lipo -info ../stage1-out/ios-arm64/libpm4_a740_ios_arm64e.a
+
+          # Probe compiler-shim & air-to-nir against iphoneos SDK (report any missing host deps for Stage 2)
+          mkdir -p ../stage1-out/obj-shim
+          SHIM_OK=1
+          for src in cpp/compiler-shim/src/*.cpp; do
+            [ -f "$src" ] || continue
+            obj="../stage1-out/obj-shim/$(basename "${src%.cpp}").o"
+            if ! "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+              -Icpp/compiler-shim/include -Icpp/air-to-nir/include -Ischema/c \
+              -c "$src" -o "$obj" 2>> ../stage1-out/reports/compiler-shim-ios.log; then
+              SHIM_OK=0
+            fi
+          done
+          if [ "$SHIM_OK" = "1" ] && ls ../stage1-out/obj-shim/*.o >/dev/null 2>&1; then
+            "$AR" rcs ../stage1-out/ios-arm64/libcompiler_shim_ios_arm64e.a ../stage1-out/obj-shim/*.o
+          else
+            echo "::warning::compiler-shim probe logged diagnostics to compiler-shim-ios.log"
+            tail -n 40 ../stage1-out/reports/compiler-shim-ios.log || true
+          fi
+
+      - name: Probe Objective-C++ NativeAdrenoMetalV2.mm against iphoneos SDK
+        working-directory: native-metal
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CXX="$(xcrun --sdk iphoneos -f clang++)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+          if "$CXX" -std=c++20 -fobjc-arc -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+            -Iobjc/NativeAdrenoMetalV2 -Ischema/c -fsyntax-only \
+            objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm > ../stage1-out/reports/objc-ios-probe.log 2>&1; then
+            echo "NativeAdrenoMetalV2.mm passed iphoneos syntax probe cleanly!"
+          else
+            echo "::warning::NativeAdrenoMetalV2.mm needs macOS->iOS header/API adaptations (expected for Stage 2); see objc-ios-probe.log"
+            head -n 60 ../stage1-out/reports/objc-ios-probe.log
+          fi
+
+      - name: Upload Stage 1 iOS artifacts & porting reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: nativemetal-ios-stage1
+          path: stage1-out/
+          retention-days: 14
