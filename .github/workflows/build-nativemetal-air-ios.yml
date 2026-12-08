@@ -34,7 +34,9 @@ jobs:
       - name: Install Meson, Ninja, Bison, Flex, Mako, PyYAML
         run: |
           brew install meson ninja bison flex
-          python3 -m pip install --user --break-system-packages mako pyyaml || python3 -m pip install --user mako pyyaml
+          MESON_PY="$(head -n 1 "$(which meson)" | sed 's/^#!//')"
+          echo "Meson Python: $MESON_PY"
+          "$MESON_PY" -m pip install --user --break-system-packages mako pyyaml || python3 -m pip install --user --break-system-packages mako pyyaml || true
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$HOME/.local/bin:$PATH"
           meson --version
           ninja --version
@@ -63,6 +65,8 @@ jobs:
           [binaries]
           c = '$CC'
           cpp = '$CXX'
+          objc = '$CC'
+          objcpp = '$CXX'
           ar = '$AR'
           strip = '$STRIP'
           pkg-config = 'false'
@@ -70,8 +74,12 @@ jobs:
           [built-in options]
           c_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN', '-DHAVE_FUNC_ATTRIBUTE_PACKED=1']
           cpp_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN', '-DHAVE_FUNC_ATTRIBUTE_PACKED=1']
+          objc_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+          objcpp_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
           c_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
           cpp_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+          objc_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+          objcpp_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
 
           [host_machine]
           system = 'darwin'
