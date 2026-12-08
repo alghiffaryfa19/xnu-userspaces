@@ -115,24 +115,48 @@ jobs:
             tail -n 40 ../stage1-out/reports/compiler-shim-ios.log || true
           fi
 
-      - name: Probe Objective-C++ NativeAdrenoMetalV2.mm against iphoneos SDK
+      - name: Compile Objective-C++ NativeAdrenoMetalV2 & RustPacBoundary for iOS (arm64e)
         working-directory: native-metal
         run: |
           SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="$(xcrun --sdk iphoneos -f clang)"
           CXX="$(xcrun --sdk iphoneos -f clang++)"
           IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
-          if "$CXX" -std=c++20 -fobjc-arc -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
-            -Iobjc/NativeAdrenoMetalV2 -Ischema/include -fsyntax-only \
-            objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm > ../stage1-out/reports/objc-ios-probe.log 2>&1; then
-            echo "NativeAdrenoMetalV2.mm passed iphoneos syntax probe cleanly!"
-          else
-            echo "::warning::NativeAdrenoMetalV2.mm needs macOS->iOS header/API adaptations (expected for Stage 2); see objc-ios-probe.log"
-            head -n 60 ../stage1-out/reports/objc-ios-probe.log
+          SHIM_INC="../track1-oneios-linux/nativemetal-ios/include"
+          mkdir -p ../stage1-out/obj-objc ../stage1-out/reports
+
+          if [ -f objc/NativeAdrenoMetalV2/RustPacBoundary.c ]; then
+            "$CC" -std=c11 -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+              -I"$SHIM_INC" -Iobjc/NativeAdrenoMetalV2 -Ischema/include \
+              -c objc/NativeAdrenoMetalV2/RustPacBoundary.c -o ../stage1-out/obj-objc/RustPacBoundary.o
+            echo "RustPacBoundary.c compiled cleanly for arm64e-apple-ios!"
           fi
 
-      - name: Upload Stage 1 iOS artifacts & porting reports
+          if "$CXX" -std=c++20 -O2 -fobjc-arc -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+            -I"$SHIM_INC" -Iobjc/NativeAdrenoMetalV2 -Ischema/include \
+            -Icpp/pm4-a740/include -Icpp/compiler-shim/include \
+            -c objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm \
+            -o ../stage1-out/obj-objc/NativeAdrenoMetalV2.o > ../stage1-out/reports/objc-ios-probe.log 2>&1; then
+            echo "NativeAdrenoMetalV2.mm compiled cleanly for arm64e-apple-ios!"
+          else
+            echo "::warning::NativeAdrenoMetalV2.mm needs additional iOS adaptations; see objc-ios-probe.log"
+            head -n 80 ../stage1-out/reports/objc-ios-probe.log
+          fi
+
+      - name: Probe C++ air-to-nir layout & build requirements for iOS
+        working-directory: native-metal
+        run: |
+          {
+            echo "=== cpp/air-to-nir files ==="
+            find cpp/air-to-nir -maxdepth 3 -type f | sort
+            echo "=== cpp/air-to-nir/README.md ==="
+            head -n 80 cpp/air-to-nir/README.md 2>/dev/null || true
+          } > ../stage1-out/reports/air-to-nir-layout.log
+          cat ../stage1-out/reports/air-to-nir-layout.log | head -n 50
+
+      - name: Upload Stage 2A iOS artifacts & porting reports
         uses: actions/upload-artifact@v4
         with:
-          name: nativemetal-ios-stage1
+          name: nativemetal-ios-stage2a
           path: stage1-out/
           retention-days: 14
