@@ -878,10 +878,7 @@ pub mod iokit {
                         abi_version: NATIVE_ADRENO_ABI_VERSION,
                         input_bits: 48,
                         output_bits: 48,
-                        flags: params_flags::HOST_IMPORT
-                            | params_flags::OWNED_COHERENT
-                            | params_flags::SUBMIT_MANIFEST
-                            | params_flags::SUBMIT_MANIFEST_FLEX,
+                        flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
                         max_bo_bytes: 512 * 1024 * 1024,
                     };
                     let b = as_bytes(&rep);

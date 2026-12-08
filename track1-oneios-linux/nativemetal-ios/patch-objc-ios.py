@@ -36,6 +36,30 @@ replacements = [
         '(strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0)',
     ),
     (
+        """static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+    return 64ULL * 1024ULL * 1024ULL;
+}""",
+        """static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+    return 8ULL * 1024ULL * 1024ULL;
+}""",
+    ),
+    (
+        """static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+    return 64ULL * 1024ULL * 1024ULL;
+}""",
+        """static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+    return 8ULL * 1024ULL * 1024ULL;
+}""",
+    ),
+    (
+        'sForceSysmem = (env != nullptr && env[0] == \'1\');',
+        'sForceSysmem = !(env != nullptr && env[0] == \'0\');',
+    ),
+    (
+        'sDisableUbwc = (env != nullptr && env[0] == \'1\');',
+        'sDisableUbwc = !(env != nullptr && env[0] == \'0\');',
+    ),
+    (
         """    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
         stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
     NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
