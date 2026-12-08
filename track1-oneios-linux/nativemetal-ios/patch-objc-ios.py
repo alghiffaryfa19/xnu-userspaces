@@ -31,6 +31,29 @@ replacements = [
         "MTLResourceStorageModeManaged",
         "((MTLResourceOptions)(1UL << 4))",
     ),
+    (
+        """    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
+        stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
+    NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+    if (access(marker.fileSystemRepresentation, F_OK) == 0) {
+        return YES;
+    }""",
+        """    // Flat iOS bundle: .../NativeAdrenoMetal.bundle/NativeAdrenoMetal -> sibling NativeAdrenoMetal.publish
+    NSString *iosDir = [[exePath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    NSString *iosMarker = [iosDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+    if (access(iosMarker.fileSystemRepresentation, F_OK) == 0) {
+        return YES;
+    }
+    // macOS bundle: .../NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
+        stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
+    NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+    if (access(marker.fileSystemRepresentation, F_OK) == 0) {
+        return YES;
+    }""",
+    ),
 ]
 
 count = 0
