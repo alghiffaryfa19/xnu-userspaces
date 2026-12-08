@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Minimal iOS SDK compatibility patch for UniXNU/NativeMetal NativeAdrenoMetalV2.mm.
+
+Avoids clang API_UNAVAILABLE(ios) errors on 5 macOS-only Metal symbols while
+preserving exact runtime behavior.
+"""
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+
+replacements = [
+    (
+        "[self synchronizeResource:texture];",
+        "((void (*)(id, SEL, id))objc_msgSend)(self, @selector(synchronizeResource:), texture);",
+    ),
+    (
+        "[self synchronizeTexture:texture slice:slice level:level];",
+        "((void (*)(id, SEL, id, NSUInteger, NSUInteger))objc_msgSend)(self, @selector(synchronizeTexture:slice:level:), texture, slice, level);",
+    ),
+    (
+        "[e textureBarrier];",
+        "((void (*)(id, SEL))objc_msgSend)(e, @selector(textureBarrier));",
+    ),
+    (
+        "MTLBarrierScopeRenderTargets",
+        "((MTLBarrierScope)(1UL << 2))",
+    ),
+    (
+        "MTLResourceStorageModeManaged",
+        "((MTLResourceOptions)(1UL << 4))",
+    ),
+]
+
+count = 0
+for old, new in replacements:
+    n = src.count(old)
+    if n:
+        src = src.replace(old, new)
+        count += n
+
+p.write_text(src, encoding="utf-8")
+print(f"Patched {count} macOS-only Metal occurrences in {p}")

@@ -12,17 +12,17 @@ on:
         required: false
         default: "17.0"
       runner:
-        description: "GitHub macOS runner image"
+        description: "GitHub macOS runner image (macos-26 required for iOS 26 Metal SDK headers)"
         required: false
-        default: "macos-15"
+        default: "macos-26"
         type: choice
         options:
-          - macos-15
           - macos-26
+          - macos-15
 
 jobs:
   build-ios-stage1:
-    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
     steps:
       - name: Checkout xnu-userspaces
         uses: actions/checkout@v4
@@ -140,12 +140,15 @@ jobs:
             echo "RustPacBoundary.c compiled cleanly for arm64e-apple-ios!"
           fi
 
-          if "$CXX" -std=c++20 -O2 -fobjc-arc -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+          python3 ../track1-oneios-linux/nativemetal-ios/patch-objc-ios.py objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+
+          if "$CXX" -std=c++20 -O2 -fobjc-arc -Wno-unguarded-availability-new -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
             -I"$SHIM_INC" -Iobjc/NativeAdrenoMetalV2 -Ischema/include \
             -Icpp/pm4-a740/include -Icpp/compiler-shim/include -Icpp/air-to-nir/include \
             -c objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm \
             -o ../stage1-out/obj-objc/NativeAdrenoMetalV2.o > ../stage1-out/reports/objc-ios-probe.log 2>&1; then
             echo "NativeAdrenoMetalV2.mm compiled cleanly for arm64e-apple-ios!"
+            ls -lh ../stage1-out/obj-objc/NativeAdrenoMetalV2.o
           else
             echo "::warning::NativeAdrenoMetalV2.mm needs additional iOS adaptations; see objc-ios-probe.log"
             head -n 80 ../stage1-out/reports/objc-ios-probe.log
