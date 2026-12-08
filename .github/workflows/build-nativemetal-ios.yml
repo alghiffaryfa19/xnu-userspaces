@@ -11,10 +11,18 @@ on:
         description: "Minimum iOS deployment target"
         required: false
         default: "17.0"
+      runner:
+        description: "GitHub macOS runner image"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
 
 jobs:
   build-ios-stage1:
-    runs-on: macos-26
+    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
     steps:
       - name: Checkout xnu-userspaces
         uses: actions/checkout@v4
