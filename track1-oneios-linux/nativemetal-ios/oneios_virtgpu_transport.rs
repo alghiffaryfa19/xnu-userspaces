@@ -9,14 +9,15 @@ pub mod iokit {
 
     use super::*;
     use crate::abi::{
-        as_bytes, device_flags, map_perm, method, params_flags, NativeAdrenoAbiBoAlloc,
-        NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap, NativeAdrenoAbiBoCpuMapReply,
-        NativeAdrenoAbiBoFree, NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap,
-        NativeAdrenoAbiBoMapReply, NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams,
-        NativeAdrenoAbiQueue, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus,
-        NativeAdrenoAbiSubmitBuffer, NativeAdrenoAbiSubmitReply, NativeAdrenoAbiSurfaceGenReply,
-        NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NATIVE_ADRENO_ABI_VERSION,
-        NATIVE_ADRENO_TUNNEL_MAGIC,
+        access_flags, as_bytes, device_flags, manifest_flags, map_perm, method, params_flags,
+        NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+        NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoFree, NativeAdrenoAbiBoImport,
+        NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply, NativeAdrenoAbiDeviceInfo,
+        NativeAdrenoAbiParams, NativeAdrenoAbiQueue, NativeAdrenoAbiQueueReply,
+        NativeAdrenoAbiStatus, NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitBuffer,
+        NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr,
+        NativeAdrenoAbiSubmitReply, NativeAdrenoAbiSurfaceGenReply, NativeAdrenoAbiTimestamp,
+        NativeAdrenoAbiWaitFence, NATIVE_ADRENO_ABI_VERSION, NATIVE_ADRENO_TUNNEL_MAGIC,
     };
 
     pub type KernReturn = i32;
@@ -82,8 +83,10 @@ pub mod iokit {
     const MSM_BO_GUEST_ALLOC: u32 = 0x8000_0000;
 
     const MSM_SUBMIT_BO_READ: u32 = 0x0001;
+    const MSM_SUBMIT_BO_WRITE: u32 = 0x0002;
     const MSM_SUBMIT_BO_NO_IMPLICIT: u32 = 0x0004;
     const MSM_SUBMIT_NO_IMPLICIT: u32 = 0x8000_0000;
+    const MSM_SUBMIT_SCOPED_SYNC: u32 = 0x4000_0000;
     const MSM_SUBMIT_CMD_BUF: u32 = 1;
 
     #[repr(C)]
@@ -730,6 +733,98 @@ pub mod iokit {
         pub const fn is_mailbox(&self) -> bool {
             false
         }
+
+        fn submit_ibs_and_accesses(
+            &mut self,
+            queue: u32,
+            ibs: &[NativeAdrenoAbiSubmitBuffer],
+            accesses: &[(u64, u32)],
+            manifest_complete: bool,
+            abi_method: u32,
+        ) -> Result<u64, XnuAdrenoError> {
+            let qid = if queue != 0 { queue } else { self.default_queue };
+            // (res_id, iova, bflags)
+            let mut submit_bos: Vec<(u32, u64, u32)> = Vec::with_capacity(ibs.len() + accesses.len());
+            let mut cmds: Vec<(u32, u32, u32)> = Vec::with_capacity(ibs.len());
+            for sb in ibs {
+                if sb.bytes == 0 {
+                    continue;
+                }
+                let bo = self
+                    .bos
+                    .get(&sb.handle)
+                    .ok_or(XnuAdrenoError::InvalidArgument("SUBMIT unknown IB handle"))?;
+                if bo.res_id == 0 || sb.iova < bo.iova {
+                    return Err(XnuAdrenoError::InvalidArgument("SUBMIT unmapped IB handle"));
+                }
+                let submit_idx = match submit_bos.iter().position(|&(r, _, _)| r == bo.res_id) {
+                    Some(idx) => idx as u32,
+                    None => {
+                        let idx = submit_bos.len() as u32;
+                        submit_bos.push((bo.res_id, bo.iova, MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_NO_IMPLICIT));
+                        idx
+                    }
+                };
+                let submit_offset = (sb.iova - bo.iova) as u32;
+                cmds.push((submit_idx, submit_offset, sb.bytes as u32));
+            }
+
+            let mut scoped = manifest_complete;
+            if scoped {
+                for &(handle, pages_and_flags) in accesses {
+                    if let Some(bo) = self.bos.get(&handle) {
+                        if bo.res_id == 0 || bo.iova == 0 {
+                            scoped = false;
+                            break;
+                        }
+                        let mut bflags = MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_NO_IMPLICIT;
+                        if (pages_and_flags & access_flags::WRITE) != 0 {
+                            bflags |= MSM_SUBMIT_BO_WRITE;
+                        }
+                        if let Some(existing) = submit_bos.iter_mut().find(|x| x.0 == bo.res_id) {
+                            existing.2 |= bflags;
+                        } else {
+                            submit_bos.push((bo.res_id, bo.iova, bflags));
+                        }
+                    } else {
+                        scoped = false;
+                        break;
+                    }
+                }
+            }
+
+            let seq = self.next_seqno();
+            let guest_fence = self.next_guest_fence;
+            self.next_guest_fence = self.next_guest_fence.wrapping_add(1).max(1);
+            let submit_flags = MSM_SUBMIT_NO_IMPLICIT | if scoped { MSM_SUBMIT_SCOPED_SYNC } else { 0 };
+            let ccmd_len = 36 + submit_bos.len() * 16 + cmds.len() * 32;
+            let mut ccmd = Vec::with_capacity(ccmd_len);
+            ccmd.extend_from_slice(&MSM_CCMD_GEM_SUBMIT.to_le_bytes());
+            ccmd.extend_from_slice(&(ccmd_len as u32).to_le_bytes());
+            ccmd.extend_from_slice(&seq.to_le_bytes());
+            ccmd.extend_from_slice(&0u32.to_le_bytes()); // rsp_off
+            ccmd.extend_from_slice(&submit_flags.to_le_bytes()); // flags
+            ccmd.extend_from_slice(&qid.to_le_bytes()); // queue_id
+            ccmd.extend_from_slice(&(submit_bos.len() as u32).to_le_bytes()); // nr_bos
+            ccmd.extend_from_slice(&(cmds.len() as u32).to_le_bytes()); // nr_cmds
+            ccmd.extend_from_slice(&guest_fence.to_le_bytes()); // fence
+            for &(res_id, iova, bflags) in &submit_bos {
+                ccmd.extend_from_slice(&bflags.to_le_bytes());
+                ccmd.extend_from_slice(&res_id.to_le_bytes());
+                ccmd.extend_from_slice(&iova.to_le_bytes());
+            }
+            for &(sidx, soff, ssize) in &cmds {
+                ccmd.extend_from_slice(&MSM_SUBMIT_CMD_BUF.to_le_bytes());
+                ccmd.extend_from_slice(&sidx.to_le_bytes());
+                ccmd.extend_from_slice(&soff.to_le_bytes());
+                ccmd.extend_from_slice(&ssize.to_le_bytes());
+                ccmd.extend_from_slice(&0u32.to_le_bytes());
+                ccmd.extend_from_slice(&0u32.to_le_bytes());
+                ccmd.extend_from_slice(&0u64.to_le_bytes());
+            }
+
+            self.exec_ccmd(&ccmd, true, abi_method)
+        }
     }
 
     impl Drop for IoKitAdrenoTransport {
@@ -783,7 +878,10 @@ pub mod iokit {
                         abi_version: NATIVE_ADRENO_ABI_VERSION,
                         input_bits: 48,
                         output_bits: 48,
-                        flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+                        flags: params_flags::HOST_IMPORT
+                            | params_flags::OWNED_COHERENT
+                            | params_flags::SUBMIT_MANIFEST
+                            | params_flags::SUBMIT_MANIFEST_FLEX,
                         max_bo_bytes: 512 * 1024 * 1024,
                     };
                     let b = as_bytes(&rep);
@@ -1015,74 +1113,20 @@ pub mod iokit {
                     }
                     let buffer_count = u32::from_le_bytes(input[0..4].try_into().unwrap()) as usize;
                     let queue = u64::from_le_bytes(input[8..16].try_into().unwrap()) as u32;
-                    let qid = if queue != 0 { queue } else { self.default_queue };
                     let buf_stride = size_of::<NativeAdrenoAbiSubmitBuffer>();
                     if 32 + buffer_count * buf_stride > input.len() {
                         return Err(XnuAdrenoError::InvalidArgument("SUBMIT buffer_count out of range"));
                     }
-
-                    // Deduplicate IB1 BOs and build MSM_CCMD_GEM_SUBMIT
-                    let mut submit_bos: Vec<(u32, u64)> = Vec::with_capacity(buffer_count);
-                    let mut cmds: Vec<(u32, u32, u32)> = Vec::with_capacity(buffer_count);
+                    let mut ibs = Vec::with_capacity(buffer_count);
                     for i in 0..buffer_count {
                         let off = 32 + i * buf_stride;
-                        let sb = unsafe {
+                        ibs.push(unsafe {
                             core::ptr::read_unaligned(
                                 input.as_ptr().add(off).cast::<NativeAdrenoAbiSubmitBuffer>(),
                             )
-                        };
-                        if sb.bytes == 0 {
-                            continue;
-                        }
-                        let bo = self
-                            .bos
-                            .get(&sb.handle)
-                            .ok_or(XnuAdrenoError::InvalidArgument("SUBMIT unknown IB handle"))?;
-                        if bo.res_id == 0 || sb.iova < bo.iova {
-                            return Err(XnuAdrenoError::InvalidArgument("SUBMIT unmapped IB handle"));
-                        }
-                        let submit_idx = match submit_bos.iter().position(|&(r, _)| r == bo.res_id) {
-                            Some(idx) => idx as u32,
-                            None => {
-                                let idx = submit_bos.len() as u32;
-                                submit_bos.push((bo.res_id, bo.iova));
-                                idx
-                            }
-                        };
-                        let submit_offset = (sb.iova - bo.iova) as u32;
-                        cmds.push((submit_idx, submit_offset, sb.bytes as u32));
+                        });
                     }
-
-                    let seq = self.next_seqno();
-                    let guest_fence = self.next_guest_fence;
-                    self.next_guest_fence = self.next_guest_fence.wrapping_add(1).max(1);
-                    let ccmd_len = 36 + submit_bos.len() * 16 + cmds.len() * 32;
-                    let mut ccmd = Vec::with_capacity(ccmd_len);
-                    ccmd.extend_from_slice(&MSM_CCMD_GEM_SUBMIT.to_le_bytes());
-                    ccmd.extend_from_slice(&(ccmd_len as u32).to_le_bytes());
-                    ccmd.extend_from_slice(&seq.to_le_bytes());
-                    ccmd.extend_from_slice(&0u32.to_le_bytes()); // rsp_off
-                    ccmd.extend_from_slice(&MSM_SUBMIT_NO_IMPLICIT.to_le_bytes()); // flags
-                    ccmd.extend_from_slice(&qid.to_le_bytes()); // queue_id
-                    ccmd.extend_from_slice(&(submit_bos.len() as u32).to_le_bytes()); // nr_bos
-                    ccmd.extend_from_slice(&(cmds.len() as u32).to_le_bytes()); // nr_cmds
-                    ccmd.extend_from_slice(&guest_fence.to_le_bytes()); // fence
-                    for &(res_id, iova) in &submit_bos {
-                        ccmd.extend_from_slice(&(MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_NO_IMPLICIT).to_le_bytes());
-                        ccmd.extend_from_slice(&res_id.to_le_bytes());
-                        ccmd.extend_from_slice(&iova.to_le_bytes());
-                    }
-                    for &(sidx, soff, ssize) in &cmds {
-                        ccmd.extend_from_slice(&MSM_SUBMIT_CMD_BUF.to_le_bytes()); // type
-                        ccmd.extend_from_slice(&sidx.to_le_bytes()); // submit_idx
-                        ccmd.extend_from_slice(&soff.to_le_bytes()); // submit_offset
-                        ccmd.extend_from_slice(&ssize.to_le_bytes()); // size
-                        ccmd.extend_from_slice(&0u32.to_le_bytes()); // pad
-                        ccmd.extend_from_slice(&0u32.to_le_bytes()); // nr_relocs
-                        ccmd.extend_from_slice(&0u64.to_le_bytes()); // relocs
-                    }
-
-                    let host_fence = self.exec_ccmd(&ccmd, true, abi_method)?;
+                    let host_fence = self.submit_ibs_and_accesses(queue, &ibs, &[], false, abi_method)?;
                     let rep = NativeAdrenoAbiSubmitReply { fence: host_fence };
                     let b = as_bytes(&rep);
                     if output.len() < b.len() {
@@ -1091,8 +1135,86 @@ pub mod iokit {
                     output[..b.len()].copy_from_slice(b);
                     Ok(b.len())
                 }
-                method::SUBMIT_MANIFEST | method::SUBMIT_MANIFEST_FLEX => {
-                    Err(XnuAdrenoError::UnsupportedMethod(abi_method))
+                method::SUBMIT_MANIFEST => {
+                    if input.len() < size_of::<NativeAdrenoAbiSubmitManifest>() {
+                        return Err(XnuAdrenoError::InvalidArgument("SUBMIT_MANIFEST input too small"));
+                    }
+                    let req = unsafe {
+                        core::ptr::read_unaligned(input.as_ptr().cast::<NativeAdrenoAbiSubmitManifest>())
+                    };
+                    let bcnt = (req.base.buffer_count as usize).min(req.base.buffers.len());
+                    let acnt = (req.access_count as usize).min(req.accesses.len());
+                    let complete = (req.manifest_flags & manifest_flags::COMPLETE) != 0;
+                    let mut accesses = Vec::with_capacity(acnt);
+                    for a in &req.accesses[..acnt] {
+                        accesses.push((a.handle, a.pages_and_flags));
+                    }
+                    let host_fence = self.submit_ibs_and_accesses(
+                        req.base.queue as u32,
+                        &req.base.buffers[..bcnt],
+                        &accesses,
+                        complete,
+                        abi_method,
+                    )?;
+                    let rep = NativeAdrenoAbiSubmitReply { fence: host_fence };
+                    let b = as_bytes(&rep);
+                    if output.len() < b.len() {
+                        return Err(XnuAdrenoError::InvalidArgument("SUBMIT_MANIFEST output too small"));
+                    }
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
+                }
+                method::SUBMIT_MANIFEST_FLEX => {
+                    let hdr_sz = size_of::<NativeAdrenoAbiSubmitManifestFlexHdr>();
+                    if input.len() < hdr_sz {
+                        return Err(XnuAdrenoError::InvalidArgument("SUBMIT_MANIFEST_FLEX header too small"));
+                    }
+                    let hdr = unsafe {
+                        core::ptr::read_unaligned(input.as_ptr().cast::<NativeAdrenoAbiSubmitManifestFlexHdr>())
+                    };
+                    let bcnt = hdr.buffer_count as usize;
+                    let acnt = hdr.access_count as usize;
+                    let buf_stride = size_of::<NativeAdrenoAbiSubmitBuffer>();
+                    let acc_stride = size_of::<NativeAdrenoAbiSubmitAccess>();
+                    let need = hdr_sz + bcnt * buf_stride + acnt * acc_stride;
+                    if need > input.len() {
+                        return Err(XnuAdrenoError::InvalidArgument("SUBMIT_MANIFEST_FLEX payload too small"));
+                    }
+                    let mut ibs = Vec::with_capacity(bcnt);
+                    for i in 0..bcnt {
+                        let off = hdr_sz + i * buf_stride;
+                        ibs.push(unsafe {
+                            core::ptr::read_unaligned(
+                                input.as_ptr().add(off).cast::<NativeAdrenoAbiSubmitBuffer>(),
+                            )
+                        });
+                    }
+                    let mut accesses = Vec::with_capacity(acnt);
+                    let acc_base = hdr_sz + bcnt * buf_stride;
+                    for i in 0..acnt {
+                        let off = acc_base + i * acc_stride;
+                        let a = unsafe {
+                            core::ptr::read_unaligned(
+                                input.as_ptr().add(off).cast::<NativeAdrenoAbiSubmitAccess>(),
+                            )
+                        };
+                        accesses.push((a.handle, a.pages_and_flags));
+                    }
+                    let complete = (hdr.manifest_flags & manifest_flags::COMPLETE) != 0;
+                    let host_fence = self.submit_ibs_and_accesses(
+                        hdr.queue as u32,
+                        &ibs,
+                        &accesses,
+                        complete,
+                        abi_method,
+                    )?;
+                    let rep = NativeAdrenoAbiSubmitReply { fence: host_fence };
+                    let b = as_bytes(&rep);
+                    if output.len() < b.len() {
+                        return Err(XnuAdrenoError::InvalidArgument("SUBMIT_MANIFEST_FLEX output too small"));
+                    }
+                    output[..b.len()].copy_from_slice(b);
+                    Ok(b.len())
                 }
                 method::WAIT_FENCE => {
                     if input.len() < size_of::<NativeAdrenoAbiWaitFence>() {
