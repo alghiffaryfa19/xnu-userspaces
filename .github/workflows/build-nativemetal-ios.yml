@@ -134,7 +134,7 @@ jobs:
 
           if "$CXX" -std=c++20 -O2 -fobjc-arc -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
             -I"$SHIM_INC" -Iobjc/NativeAdrenoMetalV2 -Ischema/include \
-            -Icpp/pm4-a740/include -Icpp/compiler-shim/include \
+            -Icpp/pm4-a740/include -Icpp/compiler-shim/include -Icpp/air-to-nir/include \
             -c objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm \
             -o ../stage1-out/obj-objc/NativeAdrenoMetalV2.o > ../stage1-out/reports/objc-ios-probe.log 2>&1; then
             echo "NativeAdrenoMetalV2.mm compiled cleanly for arm64e-apple-ios!"
