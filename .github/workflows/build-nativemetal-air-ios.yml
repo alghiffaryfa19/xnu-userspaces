@@ -1,0 +1,188 @@
+name: Build NativeMetal AIR-to-IR3 + Mesa for iOS (Stage 2B)
+
+on:
+  workflow_dispatch:
+    inputs:
+      nativemetal_ref:
+        description: "UniXNU/NativeMetal git branch, tag, or commit SHA"
+        required: false
+        default: "main"
+      ios_min_version:
+        description: "Minimum iOS deployment target"
+        required: false
+        default: "17.0"
+      runner:
+        description: "GitHub macOS runner image (macos-15 recommended for faster queue)"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+
+jobs:
+  build-air-to-nir-ios:
+    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
+    steps:
+      - name: Checkout UniXNU/NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ github.event.inputs.nativemetal_ref || 'main' }}
+          path: native-metal
+
+      - name: Install Meson, Ninja, Bison, Flex, Mako, PyYAML
+        run: |
+          brew install meson ninja bison flex
+          python3 -m pip install --user --break-system-packages mako pyyaml || python3 -m pip install --user mako pyyaml
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$HOME/.local/bin:$PATH"
+          meson --version
+          ninja --version
+
+      - name: Fetch pinned Mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+        run: |
+          mkdir -p mesa-src
+          cd mesa-src
+          git init -q
+          git remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git fetch --depth 1 origin 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          git checkout -q FETCH_HEAD
+          git rev-parse HEAD
+
+      - name: Configure & build Mesa NIR + Freedreno IR3 static archives for arm64e-apple-ios
+        run: |
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$HOME/.local/bin:$PATH"
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="$(xcrun --sdk iphoneos -f clang)"
+          CXX="$(xcrun --sdk iphoneos -f clang++)"
+          AR="$(xcrun --sdk iphoneos -f ar)"
+          STRIP="$(xcrun --sdk iphoneos -f strip)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+
+          cat > ios-arm64e.cross <<EOF
+          [binaries]
+          c = '$CC'
+          cpp = '$CXX'
+          ar = '$AR'
+          strip = '$STRIP'
+          pkg-config = 'false'
+
+          [built-in options]
+          c_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN', '-DHAVE_FUNC_ATTRIBUTE_PACKED=1']
+          cpp_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN', '-DHAVE_FUNC_ATTRIBUTE_PACKED=1']
+          c_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+          cpp_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'ios'
+          cpu_family = 'aarch64'
+          cpu = 'arm64e'
+          endian = 'little'
+          EOF
+
+          meson setup mesa-build mesa-src \
+            --cross-file ios-arm64e.cross \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Dplatforms= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dllvm=disabled \
+            -Dshader-cache=disabled \
+            -Dzstd=disabled \
+            -Dexpat=disabled \
+            -Dlibunwind=disabled \
+            -Dlmsensors=disabled \
+            -Dvalgrind=disabled \
+            -Dtools=freedreno
+
+          ninja -C mesa-build \
+            src/freedreno/ir3/libfreedreno_ir3.a \
+            src/freedreno/isa/libir3encode.a \
+            src/freedreno/isa/libir3decode.a \
+            src/freedreno/common/libfreedreno_common.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/isaspec/libisaspec.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/c11/impl/libmesa_util_c11.a \
+            src/util/libmesa_util_simd.a \
+            src/util/blake3/libblake3.a
+
+      - name: Compile cpp/air-to-nir for arm64e-apple-ios
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CXX="$(xcrun --sdk iphoneos -f clang++)"
+          AR="$(xcrun --sdk iphoneos -f ar)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+
+          MESA_SRC="$PWD/mesa-src"
+          MESA_BLD="$PWD/mesa-build"
+          AIR_DIR="$PWD/native-metal/cpp/air-to-nir"
+
+          mkdir -p stage2b-out/obj-air stage2b-out/ios-arm64e/mesa
+
+          SRCS=(
+            mtlb_parser.cpp
+            bitcode_reader.cpp
+            air_metadata.cpp
+            air_to_nir.cpp
+            ir3_pipeline.cpp
+            air_to_nir_cabi.cpp
+            air_cache.cpp
+          )
+
+          for f in "${SRCS[@]}"; do
+            echo "Compiling $f for arm64e-apple-ios..."
+            "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+              -DNM_AIR_HAS_MESA=1 -DNDEBUG -DHAVE_FUNC_ATTRIBUTE_PACKED=1 \
+              -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 \
+              -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1 \
+              -I"$AIR_DIR/include" -I"$AIR_DIR/src" \
+              -isystem "$MESA_SRC/include" \
+              -isystem "$MESA_SRC/src" \
+              -isystem "$MESA_SRC/src/compiler" \
+              -isystem "$MESA_SRC/src/compiler/nir" \
+              -isystem "$MESA_SRC/src/freedreno" \
+              -isystem "$MESA_SRC/src/freedreno/common" \
+              -isystem "$MESA_SRC/src/freedreno/ir3" \
+              -isystem "$MESA_BLD/src" \
+              -isystem "$MESA_BLD/src/compiler" \
+              -isystem "$MESA_BLD/src/compiler/nir" \
+              -isystem "$MESA_BLD/src/freedreno/ir3" \
+              -isystem "$MESA_BLD/src/freedreno/isa" \
+              -c "$AIR_DIR/src/$f" -o "stage2b-out/obj-air/${f%.cpp}.o"
+          done
+
+          "$AR" rcs stage2b-out/ios-arm64e/libair_to_nir_ios_arm64e.a stage2b-out/obj-air/*.o
+          lipo -info stage2b-out/ios-arm64e/libair_to_nir_ios_arm64e.a
+
+          for lib in \
+            src/freedreno/ir3/libfreedreno_ir3.a \
+            src/freedreno/isa/libir3encode.a \
+            src/freedreno/isa/libir3decode.a \
+            src/freedreno/common/libfreedreno_common.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/isaspec/libisaspec.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/c11/impl/libmesa_util_c11.a \
+            src/util/libmesa_util_simd.a \
+            src/util/blake3/libblake3.a; do
+            cp "$MESA_BLD/$lib" stage2b-out/ios-arm64e/mesa/
+          done
+          ls -lh stage2b-out/ios-arm64e/ stage2b-out/ios-arm64e/mesa/
+
+      - name: Upload Stage 2B AIR-to-IR3 + Mesa iOS archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: nativemetal-ios-stage2b-air
+          path: stage2b-out/ios-arm64e/
+          retention-days: 14
