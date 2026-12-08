@@ -19,3 +19,4 @@ target/
 *.order
 .sdk/
 nativemetal-ios-stage*/
+logs_*/

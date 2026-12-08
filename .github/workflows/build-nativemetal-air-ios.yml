@@ -31,14 +31,13 @@ jobs:
           ref: ${{ github.event.inputs.nativemetal_ref || 'main' }}
           path: native-metal
 
-      - name: Install Meson, Ninja, Bison, Flex, Mako, PyYAML
+      - name: Install Meson, Ninja, Bison, Flex, Mako, PyYAML, Packaging
         run: |
-          brew install meson ninja bison flex
-          MESON_PY="$(head -n 1 "$(which meson)" | sed 's/^#!//')"
-          echo "Meson Python: $MESON_PY"
-          "$MESON_PY" -m pip install --user --break-system-packages mako pyyaml || python3 -m pip install --user --break-system-packages mako pyyaml || true
-          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$HOME/.local/bin:$PATH"
-          meson --version
+          brew install ninja bison flex
+          python3 -m venv mesa-venv
+          mesa-venv/bin/pip install --upgrade pip
+          mesa-venv/bin/pip install meson mako pyyaml packaging
+          mesa-venv/bin/meson --version
           ninja --version
 
       - name: Fetch pinned Mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d
@@ -53,7 +52,7 @@ jobs:
 
       - name: Configure & build Mesa NIR + Freedreno IR3 static archives for arm64e-apple-ios
         run: |
-          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$HOME/.local/bin:$PATH"
+          export PATH="$PWD/mesa-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
           SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
           CC="$(xcrun --sdk iphoneos -f clang)"
           CXX="$(xcrun --sdk iphoneos -f clang++)"
