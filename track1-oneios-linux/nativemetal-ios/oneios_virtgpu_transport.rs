@@ -910,10 +910,15 @@ pub mod iokit {
                             bo.res_id = res_id;
                             bo.iova = req.iova;
                         }
-                    } else if existing_iova != req.iova {
-                        self.msm_set_iova(existing_res, req.iova, abi_method)?;
-                        if let Some(bo) = self.bos.get_mut(&req.handle) {
-                            bo.iova = req.iova;
+                    } else {
+                        if existing_iova != req.iova {
+                            self.msm_set_iova(existing_res, req.iova, abi_method)?;
+                            if let Some(bo) = self.bos.get_mut(&req.handle) {
+                                bo.iova = req.iova;
+                            }
+                        }
+                        if req.permissions != 0 && (req.permissions & map_perm::WRITE) == 0 {
+                            self.msm_set_bo_name(existing_res, b"ro\0\0");
                         }
                     }
                     let rep = NativeAdrenoAbiBoMapReply { iova: req.iova };

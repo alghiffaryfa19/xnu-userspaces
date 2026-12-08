@@ -44,6 +44,18 @@ def main() -> int:
             '#[cfg(target_os = "macos")]',
             '#[cfg(any(target_os = "macos", target_os = "ios"))]',
         ),
+        (
+            'const DESKTOP_MIN_RESIDENT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB',
+            'const DESKTOP_MIN_RESIDENT_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB (iOS 3 GiB guest)',
+        ),
+        (
+            'const DESKTOP_MAX_RESIDENT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB',
+            'const DESKTOP_MAX_RESIDENT_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB (iOS 3 GiB guest)',
+        ),
+        (
+            'const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 256 * 1024 * 1024;',
+            'const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 16 * 1024 * 1024;',
+        ),
     ]
     total = 0
     for old, new in replacements:
