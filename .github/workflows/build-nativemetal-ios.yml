@@ -90,7 +90,7 @@ jobs:
           for src in "${PM4_SRCS[@]}"; do
             obj="../stage1-out/obj-pm4/$(basename "${src%.cpp}").o"
             "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
-              -Icpp/pm4-a740/include -Icpp/pm4-a740/third_party -Ischema/c \
+              -Icpp/pm4-a740/include -Icpp/pm4-a740/third_party -Ischema/include \
               -c "$src" -o "$obj"
           done
           "$AR" rcs ../stage1-out/ios-arm64/libpm4_a740_ios_arm64e.a ../stage1-out/obj-pm4/*.o
@@ -103,7 +103,7 @@ jobs:
             [ -f "$src" ] || continue
             obj="../stage1-out/obj-shim/$(basename "${src%.cpp}").o"
             if ! "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
-              -Icpp/compiler-shim/include -Icpp/air-to-nir/include -Ischema/c \
+              -Icpp/compiler-shim/include -Icpp/air-to-nir/include -Ischema/include \
               -c "$src" -o "$obj" 2>> ../stage1-out/reports/compiler-shim-ios.log; then
               SHIM_OK=0
             fi
@@ -122,7 +122,7 @@ jobs:
           CXX="$(xcrun --sdk iphoneos -f clang++)"
           IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
           if "$CXX" -std=c++20 -fobjc-arc -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
-            -Iobjc/NativeAdrenoMetalV2 -Ischema/c -fsyntax-only \
+            -Iobjc/NativeAdrenoMetalV2 -Ischema/include -fsyntax-only \
             objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm > ../stage1-out/reports/objc-ios-probe.log 2>&1; then
             echo "NativeAdrenoMetalV2.mm passed iphoneos syntax probe cleanly!"
           else
