@@ -88,6 +88,16 @@ jobs:
           endian = 'little'
           EOF
 
+          # Force full libnir.a (not nir_stub.c) even with gallium/vulkan drivers disabled
+          python3 -c "
+          p = 'mesa-src/src/compiler/nir/meson.build'
+          s = open(p).read()
+          assert 'with_nir_headers_only = ' in s
+          s = s.replace('if with_nir_headers_only', 'if false')
+          s = s.replace('if not with_nir_headers_only', 'if true')
+          open(p, 'w').write(s)
+          "
+
           meson setup mesa-build mesa-src \
             --cross-file ios-arm64e.cross \
             --buildtype=release \

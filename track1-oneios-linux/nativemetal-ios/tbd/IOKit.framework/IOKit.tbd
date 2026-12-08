@@ -1,0 +1,14 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios, arm64e-ios ]
+install-name:    '/System/Library/Frameworks/IOKit.framework/IOKit'
+exports:
+  - targets:         [ arm64-ios, arm64e-ios ]
+    symbols:         [ _IOServiceOpen, _IOServiceClose, _IOConnectCallStructMethod,
+                       _IOConnectCallMethod, _IOConnectCallScalarMethod,
+                       _IOConnectMapMemory64, _IOConnectUnmapMemory64,
+                       _IOObjectRetain, _IOObjectRelease,
+                       _IOServiceGetMatchingService, _IOServiceMatching,
+                       _IORegistryEntryCreateCFProperty, _IORegistryEntryGetRegistryEntryID,
+                       _kIOMainPortDefault, _kIOMasterPortDefault ]
+...

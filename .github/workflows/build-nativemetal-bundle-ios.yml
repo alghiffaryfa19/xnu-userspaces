@@ -1,0 +1,298 @@
+name: Build NativeMetal.bundle for iOS arm64e (Stage 2C)
+
+on:
+  workflow_dispatch:
+    inputs:
+      nativemetal_ref:
+        description: "UniXNU/NativeMetal git ref"
+        required: false
+        default: "main"
+      ios_min_version:
+        description: "Minimum iOS deployment target"
+        required: false
+        default: "17.0"
+
+jobs:
+  build-bundle-ios:
+    name: Build & link NativeAdrenoMetal.bundle (arm64e-apple-ios)
+    runs-on: macos-26
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout xnu-userspaces
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with rust-src for arm64e-apple-ios
+        run: |
+          rustup component add rust-src
+          rustc --version
+          cargo --version
+
+      - name: Install Meson, Ninja, Bison, Flex + Python deps
+        run: |
+          brew install ninja bison flex
+          python3 -m venv "$PWD/mesa-venv"
+          "$PWD/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging
+          "$PWD/mesa-venv/bin/meson" --version
+
+      - name: Checkout UniXNU/NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ github.event.inputs.nativemetal_ref || 'main' }}
+          path: nativemetal
+
+      - name: Patch Rust crates with OneiOS virtgpu transport (0x4149)
+        run: |
+          python3 track1-oneios-linux/nativemetal-ios/patch-rust-ios.py \
+            nativemetal \
+            track1-oneios-linux/nativemetal-ios/oneios_virtgpu_transport.rs
+
+      - name: Build libnative_metal_v2_ffi.a for arm64e-apple-ios
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC_IOS="$(xcrun --sdk iphoneos -f clang)"
+          CXX_IOS="$(xcrun --sdk iphoneos -f clang++)"
+          AR_IOS="$(xcrun --sdk iphoneos -f ar)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+          export SDKROOT="$SDK_PATH"
+          export IPHONEOS_DEPLOYMENT_TARGET="$IOS_MIN"
+          export CC_arm64e_apple_ios="$CC_IOS"
+          export CXX_arm64e_apple_ios="$CXX_IOS"
+          export AR_arm64e_apple_ios="$AR_IOS"
+          export CFLAGS_arm64e_apple_ios="-arch arm64e -isysroot $SDK_PATH -miphoneos-version-min=$IOS_MIN"
+          export CARGO_TARGET_ARM64E_APPLE_IOS_LINKER="$CC_IOS"
+          export RUSTC_BOOTSTRAP=1
+          cargo build \
+            --manifest-path nativemetal/Cargo.toml \
+            --release \
+            --target arm64e-apple-ios \
+            -Z build-std=std,panic_unwind \
+            -p native-metal-v2-ffi
+          ls -lh nativemetal/target/arm64e-apple-ios/release/libnative_metal_v2_ffi.a
+
+      - name: Build C++ pm4-a740 and compiler-shim for arm64e-apple-ios
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CXX="$(xcrun --sdk iphoneos -f clang++)"
+          AR="$(xcrun --sdk iphoneos -f ar)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+          mkdir -p build-cpp/pm4 build-cpp/shim
+
+          for src in nativemetal/cpp/pm4-a740/src/*.cpp; do
+            obj="build-cpp/pm4/$(basename "${src%.cpp}.o")"
+            "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+              -Inativemetal/schema/include \
+              -Inativemetal/cpp/pm4-a740/include \
+              -Inativemetal/cpp/pm4-a740/third_party/mesa-registers/generated \
+              -c "$src" -o "$obj"
+          done
+          "$AR" rcs build-cpp/libpm4_a740.a build-cpp/pm4/*.o
+
+          for src in nativemetal/cpp/compiler-shim/src/*.cpp; do
+            obj="build-cpp/shim/$(basename "${src%.cpp}.o")"
+            "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+              -Inativemetal/schema/include \
+              -Inativemetal/cpp/compiler-shim/include \
+              -c "$src" -o "$obj"
+          done
+          "$AR" rcs build-cpp/libcompiler_shim.a build-cpp/shim/*.o
+
+      - name: Clone & build Mesa NIR + Freedreno IR3 static archives for arm64e-apple-ios
+        run: |
+          mkdir -p mesa-src
+          cd mesa-src
+          git init -q
+          git remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git fetch --depth 1 origin 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          git checkout -q FETCH_HEAD
+          cd ..
+
+          # Force full libnir.a (not nir_stub.c) even with gallium/vulkan drivers disabled
+          python3 -c "
+          p = 'mesa-src/src/compiler/nir/meson.build'
+          s = open(p).read()
+          assert 'if with_nir_headers_only' in s
+          s = s.replace('if with_nir_headers_only', 'if false')
+          s = s.replace('if not with_nir_headers_only', 'if true')
+          open(p, 'w').write(s)
+          "
+
+          export PATH="$PWD/mesa-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="$(xcrun --sdk iphoneos -f clang)"
+          CXX="$(xcrun --sdk iphoneos -f clang++)"
+          AR="$(xcrun --sdk iphoneos -f ar)"
+          STRIP="$(xcrun --sdk iphoneos -f strip)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+
+          cat > ios-arm64e.cross <<EOF
+          [binaries]
+          c = '$CC'
+          cpp = '$CXX'
+          objc = '$CC'
+          objcpp = '$CXX'
+          ar = '$AR'
+          strip = '$STRIP'
+          pkg-config = 'false'
+
+          [built-in options]
+          c_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN', '-DHAVE_FUNC_ATTRIBUTE_PACKED=1']
+          cpp_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN', '-DHAVE_FUNC_ATTRIBUTE_PACKED=1']
+          objc_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+          objcpp_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+          c_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+          cpp_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+          objc_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+          objcpp_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-miphoneos-version-min=$IOS_MIN']
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'ios'
+          cpu_family = 'aarch64'
+          cpu = 'arm64e'
+          endian = 'little'
+          EOF
+
+          meson setup mesa-build mesa-src \
+            --cross-file ios-arm64e.cross \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Dplatforms= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dllvm=disabled \
+            -Dshader-cache=disabled \
+            -Dzstd=disabled \
+            -Dexpat=disabled \
+            -Dlibunwind=disabled \
+            -Dlmsensors=disabled \
+            -Dvalgrind=disabled \
+            -Dtools=freedreno
+
+          ninja -C mesa-build \
+            src/freedreno/ir3/libfreedreno_ir3.a \
+            src/freedreno/isa/libir3encode.a \
+            src/freedreno/isa/libir3decode.a \
+            src/freedreno/common/libfreedreno_common.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/isaspec/libisaspec.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/c11/impl/libmesa_util_c11.a \
+            src/util/libmesa_util_simd.a \
+            src/util/blake3/libblake3.a
+
+          ls -lh mesa-build/src/compiler/nir/libnir.a
+
+      - name: Build cpp/air-to-nir for arm64e-apple-ios
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CXX="$(xcrun --sdk iphoneos -f clang++)"
+          AR="$(xcrun --sdk iphoneos -f ar)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+          mkdir -p build-air
+          for f in mtlb_parser bitcode_reader air_metadata air_to_nir ir3_pipeline air_to_nir_cabi air_cache; do
+            "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+              -DNM_AIR_HAS_MESA=1 -DNDEBUG \
+              -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 \
+              -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1 \
+              -Inativemetal/cpp/air-to-nir/include \
+              -Inativemetal/cpp/air-to-nir/src \
+              -isystem mesa-src/include \
+              -isystem mesa-src/src \
+              -isystem mesa-src/src/compiler \
+              -isystem mesa-src/src/compiler/nir \
+              -isystem mesa-src/src/freedreno \
+              -isystem mesa-src/src/freedreno/common \
+              -isystem mesa-src/src/freedreno/ir3 \
+              -isystem mesa-build/src \
+              -isystem mesa-build/src/compiler \
+              -isystem mesa-build/src/compiler/nir \
+              -isystem mesa-build/src/freedreno \
+              -isystem mesa-build/src/freedreno/common \
+              -isystem mesa-build/src/freedreno/ir3 \
+              -c "nativemetal/cpp/air-to-nir/src/${f}.cpp" -o "build-air/${f}.o"
+          done
+          "$AR" rcs build-air/libair_to_nir.a build-air/*.o
+
+      - name: Compile ObjC++ NativeAdrenoMetalV2.mm and RustPacBoundary.c for arm64e-apple-ios
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="$(xcrun --sdk iphoneos -f clang)"
+          CXX="$(xcrun --sdk iphoneos -f clang++)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+          mkdir -p build-objc
+
+          cp nativemetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm build-objc/NativeAdrenoMetalV2.mm
+          python3 track1-oneios-linux/nativemetal-ios/patch-objc-ios.py build-objc/NativeAdrenoMetalV2.mm
+
+          "$CC" -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+            -c nativemetal/objc/NativeAdrenoMetalV2/RustPacBoundary.c -o build-objc/RustPacBoundary.o
+
+          "$CXX" -std=c++20 -ObjC++ -fobjc-arc -O2 -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+            -Itrack1-oneios-linux/nativemetal-ios/include \
+            -Inativemetal/objc/NativeAdrenoMetalV2 \
+            -Inativemetal/schema/include \
+            -Inativemetal/cpp/air-to-nir/include \
+            -c build-objc/NativeAdrenoMetalV2.mm -o build-objc/NativeAdrenoMetalV2.o
+
+      - name: Link & codesign NativeAdrenoMetal.bundle (arm64e-apple-ios)
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CXX="$(xcrun --sdk iphoneos -f clang++)"
+          IOS_MIN="${{ github.event.inputs.ios_min_version || '17.0' }}"
+          BUNDLE="out-bundle/NativeAdrenoMetal.bundle"
+          mkdir -p "$BUNDLE"
+
+          "$CXX" -bundle -arch arm64e -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_MIN" \
+            -Ftrack1-oneios-linux/nativemetal-ios/tbd \
+            -Wl,-dead_strip \
+            build-objc/NativeAdrenoMetalV2.o \
+            build-objc/RustPacBoundary.o \
+            nativemetal/target/arm64e-apple-ios/release/libnative_metal_v2_ffi.a \
+            build-cpp/libpm4_a740.a \
+            build-cpp/libcompiler_shim.a \
+            build-air/libair_to_nir.a \
+            mesa-build/src/freedreno/ir3/libfreedreno_ir3.a \
+            mesa-build/src/freedreno/isa/libir3encode.a \
+            mesa-build/src/freedreno/isa/libir3decode.a \
+            mesa-build/src/freedreno/common/libfreedreno_common.a \
+            mesa-build/src/compiler/nir/libnir.a \
+            mesa-build/src/compiler/isaspec/libisaspec.a \
+            mesa-build/src/compiler/libcompiler.a \
+            mesa-build/src/util/libmesa_util.a \
+            mesa-build/src/c11/impl/libmesa_util_c11.a \
+            mesa-build/src/util/libmesa_util_simd.a \
+            mesa-build/src/util/blake3/libblake3.a \
+            -framework Foundation \
+            -framework Metal \
+            -framework IOSurface \
+            -framework CoreFoundation \
+            -framework IOKit \
+            -framework IOGPU \
+            -lobjc -lz -lc++ \
+            -o "$BUNDLE/NativeAdrenoMetal"
+
+          cp track1-oneios-linux/nativemetal-ios/Info.plist "$BUNDLE/Info.plist"
+          codesign -f -s - --identifier com.unixnu.nativeadrenometal "$BUNDLE/NativeAdrenoMetal"
+
+          echo "=== Mach-O verification ==="
+          file "$BUNDLE/NativeAdrenoMetal"
+          ls -lh "$BUNDLE/NativeAdrenoMetal"
+          otool -L "$BUNDLE/NativeAdrenoMetal"
+          otool -l "$BUNDLE/NativeAdrenoMetal" | grep -A 4 LC_BUILD_VERSION || true
+          nm -gU "$BUNDLE/NativeAdrenoMetal" | grep "OBJC_CLASS_\$_NativeAdrenoMetalDevice" || true
+
+      - name: Upload NativeAdrenoMetal.bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nativemetal-ios-bundle
+          path: out-bundle/NativeAdrenoMetal.bundle
+          retention-days: 14

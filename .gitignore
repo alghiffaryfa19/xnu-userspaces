@@ -19,4 +19,8 @@ target/
 *.order
 .sdk/
 nativemetal-ios-stage*/
+nativemetal-ios-stage*.zip
+nativemetal-ios-bundle/
+nativemetal-ios-bundle*.zip
+__pycache__/
 logs_*/
