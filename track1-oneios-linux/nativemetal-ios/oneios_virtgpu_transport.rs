@@ -823,7 +823,11 @@ pub mod iokit {
                 ccmd.extend_from_slice(&0u64.to_le_bytes());
             }
 
-            self.exec_ccmd(&ccmd, true, abi_method)
+            let host_fence = self.exec_ccmd(&ccmd, true, abi_method)?;
+            // Diagnostic isolation: wait synchronously for GPU + host ShadowBo download to finish
+            // before returning so guest CPU cannot overwrite ring/uniform BOs for Frame N+1 mid-dl.
+            let _ = wait_fence_tunnel_raw(self.connect, self.selector, host_fence, FOREVER_NS);
+            Ok(host_fence)
         }
     }
 
