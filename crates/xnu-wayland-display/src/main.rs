@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+mod idroid_proto;
 mod input_proto;
 mod wayland_app;
 mod xhd_proto;
@@ -210,6 +211,7 @@ fn main() {
     let mut proto: Option<String> = None;
     let mut socket_path: Option<PathBuf> = None;
     let mut input_socket_path: Option<PathBuf> = None;
+    let mut idroid_addr = String::from("127.0.0.1:27042");
     let mut max_seconds: Option<u64> = None;
     let mut log_input = false;
 
@@ -260,6 +262,12 @@ fn main() {
                 i += 1;
                 input_socket_path = args.get(i).map(PathBuf::from);
             }
+            "--idroid-addr" => {
+                i += 1;
+                if let Some(a) = args.get(i) {
+                    idroid_addr = a.clone();
+                }
+            }
             "-h" | "--help" => {
                 print_usage();
                 return;
@@ -273,17 +281,24 @@ fn main() {
         i += 1;
     }
 
+    let mut idroid_input_sink: Option<InputSink> = None;
     let source: Box<dyn FrameSource> = if self_test {
         Box::new(PatternSource { tick: 0 })
     } else if proto.as_deref() == Some("oneios") {
         let sock = socket_path.expect("--socket is required with --proto oneios");
         Box::new(OneIosSource::connect(&sock, width, height, hz).expect("failed to connect to display.sock"))
+    } else if proto.as_deref() == Some("idroid") {
+        let (src, sink) = idroid_proto::connect_idroid(idroid_addr, width, height, log_input);
+        idroid_input_sink = Some(sink);
+        Box::new(src)
     } else {
         print_usage();
         std::process::exit(2);
     };
 
-    let input_sink: Option<InputSink> = if let Some(in_path) = input_socket_path {
+    let input_sink: Option<InputSink> = if let Some(sink) = idroid_input_sink {
+        Some(sink)
+    } else if let Some(in_path) = input_socket_path {
         let dgram = std::os::unix::net::UnixDatagram::unbound().ok();
         Some(Arc::new(Mutex::new(Box::new(move |ev: InputEvent| {
             if log_input {

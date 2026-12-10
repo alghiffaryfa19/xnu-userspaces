@@ -1,0 +1,24 @@
+diff --git a/kernel/main.cpp b/kernel/main.cpp
+index 69bfa50..d5a03d2 100644
+--- a/kernel/main.cpp
++++ b/kernel/main.cpp
+@@ -7,6 +7,7 @@
+ #include <dirent.h>
+ #include <unistd.h>
+ 
++#include <signal.h>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+diff --git a/kernel/path.cpp b/kernel/path.cpp
+index 3c8f1c5..d7e1363 100644
+--- a/kernel/path.cpp
++++ b/kernel/path.cpp
+@@ -9,6 +9,7 @@
+ #include <unistd.h>
+ 
+ #include "darwin.h"
++#include <cstdio>
+ #include "log.h"
+ 
+ namespace idroid::path {
