@@ -30,7 +30,12 @@ jobs:
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           MAC_SDK="$(xcrun --sdk macosx --show-sdk-path)"
           if [ ! -f "$IOS_SDK/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h" ]; then
-            cp "$MAC_SDK/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h" out/inc/CoreAudio/
+            for h in "$MAC_SDK/System/Library/Frameworks/CoreAudio.framework/Headers/"*.h; do
+              base="$(basename "$h")"
+              if [ ! -f "$IOS_SDK/System/Library/Frameworks/CoreAudio.framework/Headers/$base" ]; then
+                cp "$h" out/inc/CoreAudio/
+              fi
+            done
           fi
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -g -Wall -Wno-unused-parameter -bundle \
             -Iout/inc -framework CoreFoundation -framework CoreAudio \
