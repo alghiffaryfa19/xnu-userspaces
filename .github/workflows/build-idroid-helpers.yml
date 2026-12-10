@@ -1,0 +1,47 @@
+name: Build iDroid Guest Helpers (DNS + Audio arm64e)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner (macos-15 is fast with Xcode 16.4/iOS 18.5 SDK)"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+
+jobs:
+  build-idroid-helpers:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    steps:
+      - name: Clone tiann/iDroid
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/tiann/iDroid.git idroid-src
+
+      - name: Build idroid-dns and iDroidAudio.driver (arm64e)
+        run: |
+          set -euo pipefail
+          cd idroid-src
+
+          mkdir -p out/idroid-helpers/iDroidAudio.driver
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -g -Wall -Wno-unused-parameter -bundle \
+            -framework CoreFoundation -framework CoreAudio \
+            guest/audio/idroid_audio.c -o out/idroid-helpers/iDroidAudio.driver/iDroidAudio
+          rm -rf out/idroid-helpers/iDroidAudio.driver/iDroidAudio.dSYM
+          codesign -f -s - out/idroid-helpers/iDroidAudio.driver/iDroidAudio
+          cp guest/audio/Info.plist out/idroid-helpers/iDroidAudio.driver/Info.plist
+
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -Wall -fblocks \
+            guest/dns/idroid-dns.c -o out/idroid-helpers/idroid-dns
+          codesign -f -s - out/idroid-helpers/idroid-dns
+
+          ls -lh out/idroid-helpers out/idroid-helpers/iDroidAudio.driver
+
+      - name: Upload idroid-helpers-bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-helpers-bundle
+          path: idroid-src/out/idroid-helpers

@@ -18,5 +18,6 @@ fi
 cmake -S "$IDROID_DIR" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C "$BUILD_DIR"
 mkdir -p "$ROOT_DIR/work/runtime/bin"
-cp "$BUILD_DIR/ikernel" "$ROOT_DIR/work/runtime/bin/ikernel"
+cp "$BUILD_DIR/ikernel" "$ROOT_DIR/work/runtime/bin/ikernel.new"
+mv "$ROOT_DIR/work/runtime/bin/ikernel.new" "$ROOT_DIR/work/runtime/bin/ikernel"
 echo "Built $ROOT_DIR/work/runtime/bin/ikernel"

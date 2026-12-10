@@ -21,6 +21,7 @@ const MAGIC_IDFB: u32 = 0x4246_4449; // 'IDFB'
 const MAGIC_IDPW: u32 = 0x5750_4449; // 'IDPW'
 const MAGIC_IDTC: u32 = 0x4354_4449; // 'IDTC'
 const MAGIC_IDTM: u32 = 0x4d54_4449; // 'IDTM'
+const MAGIC_IDKY: u32 = 0x594b_4449; // 'IDKY'
 
 #[derive(Default)]
 struct SharedFrame {
@@ -56,6 +57,58 @@ fn send_touch_packet(stream: &mut TcpStream, finger: u32, phase: u32, x: f32, y:
     tc[12..16].copy_from_slice(&x.clamp(0.0, 1.0).to_le_bytes());
     tc[16..20].copy_from_slice(&y.clamp(0.0, 1.0).to_le_bytes());
     stream.write_all(&tc)
+}
+
+fn send_key_packet(stream: &mut TcpStream, page: u32, usage: u32, down: bool) -> std::io::Result<()> {
+    let mut k = [0u8; 20];
+    k[0..4].copy_from_slice(&MAGIC_IDKY.to_le_bytes());
+    k[4..8].copy_from_slice(&page.to_le_bytes());
+    k[8..12].copy_from_slice(&usage.to_le_bytes());
+    k[12..16].copy_from_slice(&(down as u32).to_le_bytes());
+    stream.write_all(&k)
+}
+
+/// Linux evdev keycode -> (HID usage page, usage).
+fn evdev_to_hid(code: u32) -> Option<(u32, u32)> {
+    const KB: u32 = 0x07;
+    const CONSUMER: u32 = 0x0C;
+    let u = match code {
+        1 => 0x29,                       // Esc
+        2..=10 => 0x1E + (code - 2),     // 1..9
+        11 => 0x27,                      // 0
+        12 => 0x2D, 13 => 0x2E, 14 => 0x2A, 15 => 0x2B, // - = Backspace Tab
+        16 => 0x14, 17 => 0x1A, 18 => 0x08, 19 => 0x15, 20 => 0x17, // q w e r t
+        21 => 0x1C, 22 => 0x18, 23 => 0x0C, 24 => 0x12, 25 => 0x13, // y u i o p
+        26 => 0x2F, 27 => 0x30, 28 => 0x28, 29 => 0xE0, // [ ] Enter LCtrl
+        30 => 0x04, 31 => 0x16, 32 => 0x07, 33 => 0x09, 34 => 0x0A, // a s d f g
+        35 => 0x0B, 36 => 0x0D, 37 => 0x0E, 38 => 0x0F, // h j k l
+        39 => 0x33, 40 => 0x34, 41 => 0x35, 42 => 0xE1, 43 => 0x31, // ; ' ` LShift \
+        44 => 0x1D, 45 => 0x1B, 46 => 0x06, 47 => 0x19, 48 => 0x05, // z x c v b
+        49 => 0x11, 50 => 0x10, 51 => 0x36, 52 => 0x37, 53 => 0x38, // n m , . /
+        54 => 0xE5, 55 => 0x55, 56 => 0xE2, 57 => 0x2C, 58 => 0x39, // RShift KP* LAlt Space Caps
+        59..=68 => 0x3A + (code - 59),   // F1..F10
+        87 => 0x44, 88 => 0x45,          // F11 F12
+        69 => 0x53, 70 => 0x47,          // NumLock ScrollLock
+        71 => 0x5F, 72 => 0x60, 73 => 0x61, 74 => 0x56, // KP7 KP8 KP9 KP-
+        75 => 0x5C, 76 => 0x5D, 77 => 0x5E, 78 => 0x57, // KP4 KP5 KP6 KP+
+        79 => 0x59, 80 => 0x5A, 81 => 0x5B, 82 => 0x62, 83 => 0x63, // KP1 KP2 KP3 KP0 KP.
+        86 => 0x64,                      // 102nd
+        96 => 0x58, 97 => 0xE4, 98 => 0x54, 99 => 0x46, 100 => 0xE6, // KPEnter RCtrl KP/ SysRq RAlt
+        102 => 0x4A, 103 => 0x52, 104 => 0x4B, 105 => 0x50, 106 => 0x4F, // Home Up PgUp Left Right
+        107 => 0x4D, 108 => 0x51, 109 => 0x4E, 110 => 0x49, 111 => 0x4C, // End Down PgDn Insert Delete
+        119 => 0x48,                     // Pause
+        125 => 0xE3, 126 => 0xE7, 127 => 0x65, // LMeta(Cmd) RMeta Menu
+        113 => return Some((CONSUMER, 0xE2)), // Mute
+        114 => return Some((CONSUMER, 0xEA)), // VolumeDown
+        115 => return Some((CONSUMER, 0xE9)), // VolumeUp
+        163 => return Some((CONSUMER, 0xB5)), // NextSong
+        164 => return Some((CONSUMER, 0xCD)), // PlayPause
+        165 => return Some((CONSUMER, 0xB6)), // PreviousSong
+        224 => return Some((CONSUMER, 0x70)), // BrightnessDown
+        225 => return Some((CONSUMER, 0x6F)), // BrightnessUp
+        _ => return None,
+    };
+    Some((KB, u))
 }
 
 pub fn connect_idroid(
@@ -148,14 +201,17 @@ pub fn connect_idroid(
         };
         let nx = ev.x as f32 / pw;
         let ny = ev.y as f32 / ph;
+        // ikernel's kRimY is ~1.4% (2mm). Snap touches starting in the bottom 5% to 0.995
+        // so the Home bar swipe-up gesture reliably sets kFromEdgeTip on a scaled desktop window.
+        let snap_down_y = |y: f32| if y >= 0.95 { 0.995 } else if y <= 0.03 { 0.005 } else { y };
         let res = match ev.kind {
-            InputKind::TouchDown => send_touch_packet(s, ev.id, 0, nx, ny),
-            InputKind::TouchMotion => send_touch_packet(s, ev.id, 1, nx, ny),
-            InputKind::TouchUp => send_touch_packet(s, ev.id, 2, nx, ny),
+            InputKind::TouchDown => send_touch_packet(s, ev.id % 5, 0, nx, snap_down_y(ny)),
+            InputKind::TouchMotion => send_touch_packet(s, ev.id % 5, 1, nx, ny),
+            InputKind::TouchUp => send_touch_packet(s, ev.id % 5, 2, nx, ny),
             InputKind::PointerButton => {
                 if ev.value != 0 {
                     pointer_down = true;
-                    send_touch_packet(s, 0, 0, nx, ny)
+                    send_touch_packet(s, 0, 0, nx, snap_down_y(ny))
                 } else if pointer_down {
                     pointer_down = false;
                     send_touch_packet(s, 0, 2, nx, ny)
@@ -166,6 +222,56 @@ pub fn connect_idroid(
             InputKind::PointerMove => {
                 if pointer_down {
                     send_touch_packet(s, 0, 1, nx, ny)
+                } else {
+                    Ok(())
+                }
+            }
+            InputKind::PointerScroll => {
+                if !pointer_down && ev.y != 0 {
+                    // Convert desktop scroll wheel/trackpad into a quick vertical touch swipe
+                    let dir = if ev.y > 0 { -1.0f32 } else { 1.0f32 };
+                    let start_y = 0.55f32;
+                    let step_dy = dir * 0.035;
+                    let mut r = send_touch_packet(s, 0, 0, 0.5, start_y);
+                    for step in 1..=5 {
+                        if r.is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                        r = send_touch_packet(s, 0, 1, 0.5, (start_y + step_dy * step as f32).clamp(0.1, 0.9));
+                    }
+                    if r.is_ok() {
+                        std::thread::sleep(Duration::from_millis(8));
+                        r = send_touch_packet(s, 0, 2, 0.5, (start_y + step_dy * 5.0).clamp(0.1, 0.9));
+                    }
+                    r
+                } else {
+                    Ok(())
+                }
+            }
+            InputKind::Key => {
+                // Escape still triggers the Home
+                // swipe-up gesture (there is no Home key on the panel); every other key goes to
+                // iOS as a hardware keyboard key (HID usage page 7) or a consumer key.
+                if ev.extra == 0xff1b && ev.value != 0 {
+                    let mut r = send_touch_packet(s, 0, 0, 0.5, 0.995);
+                    for step in 1..=8 {
+                        if r.is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(12));
+                        let y = 0.995 - (step as f32) * 0.07;
+                        r = send_touch_packet(s, 0, 1, 0.5, y);
+                    }
+                    if r.is_ok() {
+                        std::thread::sleep(Duration::from_millis(12));
+                        r = send_touch_packet(s, 0, 2, 0.5, 0.435);
+                    }
+                    r
+                } else if ev.extra == 0xff1b {
+                    Ok(())
+                } else if let Some((page, usage)) = evdev_to_hid(ev.id) {
+                    send_key_packet(s, page, usage, ev.value != 0)
                 } else {
                     Ok(())
                 }

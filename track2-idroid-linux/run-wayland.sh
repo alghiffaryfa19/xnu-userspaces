@@ -5,12 +5,61 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IKERNEL="$ROOT_DIR/work/runtime/bin/ikernel"
 GPU_HOST="$ROOT_DIR/work/runtime/bin/gpu-host"
 WAYLAND_DISP="$ROOT_DIR/work/runtime/bin/xnu-wayland-display"
-IDROID_ROOT="${1:-$ROOT_DIR/work/idroid/root}"
+IDROID_ROOT="$ROOT_DIR/work/idroid/root"
+GPU_BACKEND="${IDROID_GPU_BACKEND:-turnip}"
+DRM_NODE="${IDROID_DRM_NODE:-/dev/dri/renderD128}"
 LOG_DIR="$ROOT_DIR/work/idroid/session"
 PANEL_PORT="${IDROID_PANEL_PORT:-27042}"
 REFRESH_HZ="${IDROID_HZ:-60}"
 GPU_SOCK="${IDROID_GPU_SOCKET:-$LOG_DIR/gpu-host.sock}"
-BUNDLE_DST="$IDROID_ROOT/System/Library/Extensions/reims-graphics.bundle"
+
+usage() {
+  cat <<'EOF'
+Usage: ./track2-idroid-linux/run-wayland.sh [OPTIONS] [IDROID_ROOT]
+
+Options:
+  --gpu-backend <turnip|nativemetal|sw>   Select GPU backend (default: turnip)
+  --drm-node <PATH>                       DRM render node for nativemetal (default: /dev/dri/renderD128)
+  --root <DIR>                            Path to prepared iDroid rootfs
+  -h, --help                              Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --gpu-backend)
+      GPU_BACKEND="${2:?missing value for --gpu-backend}"
+      shift 2
+      ;;
+    --gpu-backend=*)
+      GPU_BACKEND="${1#*=}"
+      shift
+      ;;
+    --drm-node)
+      DRM_NODE="${2:?missing value for --drm-node}"
+      shift 2
+      ;;
+    --root)
+      IDROID_ROOT="${2:?missing value for --root}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      IDROID_ROOT="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ "${IDROID_SW:-0}" = "1" ]; then
+  GPU_BACKEND="sw"
+fi
+
+BUNDLE_RGFX="$IDROID_ROOT/System/Library/Extensions/reims-graphics.bundle"
+BUNDLE_NM="$IDROID_ROOT/System/Library/Extensions/NativeAdrenoMetal.bundle"
 
 mkdir -p "$LOG_DIR"
 
@@ -28,25 +77,77 @@ if [ ! -d "$IDROID_ROOT/sbin" ] || [ ! -x "$IDROID_ROOT/sbin/launchd" ]; then
   exit 1
 fi
 
-# Auto-install reims-graphics.bundle if the user downloaded/extracted it in workspace root or work/idroid/
-if [ ! -f "$BUNDLE_DST/reims-graphics" ]; then
+# Auto-install NativeAdrenoMetal.bundle if requested
+if [ "$GPU_BACKEND" = "nativemetal" ] && [ ! -f "$BUNDLE_NM/NativeAdrenoMetal" ]; then
+  for cand in \
+    "$ROOT_DIR/nativemetal-ios-bundle/NativeAdrenoMetal.bundle" \
+    "$ROOT_DIR/NativeAdrenoMetal.bundle"; do
+    if [ -f "$cand/NativeAdrenoMetal" ]; then
+      echo "Installing NativeAdrenoMetal.bundle from $cand -> $BUNDLE_NM"
+      rm -rf "$BUNDLE_NM"
+      mkdir -p "$(dirname "$BUNDLE_NM")"
+      cp -a "$cand" "$BUNDLE_NM"
+      break
+    fi
+  done
+fi
+
+# Auto-install reims-graphics.bundle if requested
+if [ "$GPU_BACKEND" = "turnip" ] && [ ! -f "$BUNDLE_RGFX/reims-graphics" ]; then
   for cand in \
     "$ROOT_DIR/reims-graphics.bundle" \
     "$ROOT_DIR/work/idroid/reims-graphics.bundle" \
     "$ROOT_DIR/reims-graphics-bundle/reims-graphics.bundle"; do
     if [ -f "$cand/reims-graphics" ]; then
-      echo "Installing reims-graphics.bundle from $cand -> $BUNDLE_DST"
-      rm -rf "$BUNDLE_DST"
-      mkdir -p "$(dirname "$BUNDLE_DST")"
-      cp -a "$cand" "$BUNDLE_DST"
+      echo "Installing reims-graphics.bundle from $cand -> $BUNDLE_RGFX"
+      rm -rf "$BUNDLE_RGFX"
+      mkdir -p "$(dirname "$BUNDLE_RGFX")"
+      cp -a "$cand" "$BUNDLE_RGFX"
       break
     fi
   done
-  if [ ! -f "$BUNDLE_DST/reims-graphics" ] && [ -f "$ROOT_DIR/reims-graphics-bundle.zip" ]; then
-    echo "Extracting $ROOT_DIR/reims-graphics-bundle.zip -> $(dirname "$BUNDLE_DST")"
-    mkdir -p "$(dirname "$BUNDLE_DST")"
-    unzip -qo "$ROOT_DIR/reims-graphics-bundle.zip" -d "$(dirname "$BUNDLE_DST")"
-  fi
+fi
+
+# Auto-install idroid-dns and iDroidAudio.driver if present
+if [ ! -x "$IDROID_ROOT/usr/libexec/idroid-dns" ]; then
+  for cand in \
+    "$ROOT_DIR/idroid-helpers-bundle/idroid-dns" \
+    "$ROOT_DIR/idroid-dns" \
+    "$ROOT_DIR/work/idroid/idroid-dns"; do
+    if [ -f "$cand" ]; then
+      echo "Installing idroid-dns from $cand"
+      mkdir -p "$IDROID_ROOT/usr/libexec"
+      cp -f "$cand" "$IDROID_ROOT/usr/libexec/idroid-dns"
+      chmod 0755 "$IDROID_ROOT/usr/libexec/idroid-dns"
+      if [ -x "$ROOT_DIR/work/runtime/bin/fwprep" ]; then
+        "$ROOT_DIR/work/runtime/bin/fwprep" job -root "$IDROID_ROOT"
+      fi
+      break
+    fi
+  done
+fi
+
+if [ ! -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ]; then
+  for cand in \
+    "$ROOT_DIR/idroid-helpers-bundle/iDroidAudio.driver" \
+    "$ROOT_DIR/iDroidAudio.driver" \
+    "$ROOT_DIR/work/idroid/iDroidAudio.driver"; do
+    if [ -f "$cand/iDroidAudio" ]; then
+      echo "Installing iDroidAudio.driver from $cand"
+      mkdir -p "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL"
+      rm -rf "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+      cp -a "$cand" "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+      chmod 0755 "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio"
+      break
+    fi
+  done
+fi
+
+# Sync host DNS config into guest rootfs
+if [ -f /etc/resolv.conf ]; then
+  mkdir -p "$IDROID_ROOT/etc" "$IDROID_ROOT/var/run"
+  cp -f /etc/resolv.conf "$IDROID_ROOT/etc/resolv.conf" 2>/dev/null || true
+  cp -f /etc/resolv.conf "$IDROID_ROOT/var/run/resolv.conf" 2>/dev/null || true
 fi
 
 LOG_FILE="$LOG_DIR/last-run.log"
@@ -60,9 +161,11 @@ kill_all_by_exe() {
   for pid in /proc/[0-9]*; do
     pid="${pid#/proc/}"
     exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
-    if [ "$exe" = "$target" ]; then
-      kill -9 "$pid" 2>/dev/null || true
-    fi
+    case "$exe" in
+      "$target"|"$target (deleted)"|"$target.new")
+        kill -9 "$pid" 2>/dev/null || true
+        ;;
+    esac
   done
 }
 
@@ -72,59 +175,97 @@ kill_all_by_exe "$GPU_HOST"
 rm -f "$GPU_SOCK"
 
 cleanup() {
+  trap - EXIT INT TERM
   if [ -n "${DISP_PID:-}" ]; then
-    kill -TERM "$DISP_PID" 2>/dev/null || true
+    kill -KILL "$DISP_PID" 2>/dev/null || true
+  fi
+  if [ -n "${AUDIO_PID:-}" ]; then
+    kill -KILL "$AUDIO_PID" 2>/dev/null || true
   fi
   if [ -n "${GPU_PID:-}" ]; then
-    kill -TERM "$GPU_PID" 2>/dev/null || true
+    kill -KILL "$GPU_PID" 2>/dev/null || true
   fi
   kill_all_by_exe "$IKERNEL"
   kill_all_by_exe "$GPU_HOST"
   rm -f "$GPU_SOCK"
+  exit 0
 }
 trap cleanup EXIT INT TERM
 
 GPU_ARGS=()
-if [ "${IDROID_SW:-0}" != "1" ] && [ -x "$GPU_HOST" ] && [ -f "$BUNDLE_DST/reims-graphics" ]; then
-  echo "Starting iDroid GPU host (Mesa Turnip Vulkan) on $GPU_SOCK ..."
-  : > "$GPU_LOG"
-  VK_ICD_DEFAULT="/usr/share/vulkan/icd.d/freedreno_icd.json"
-  if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f "$VK_ICD_DEFAULT" ]; then
-    export VK_ICD_FILENAMES="$VK_ICD_DEFAULT"
-  fi
-  HOME="$LOG_DIR" TMPDIR="$LOG_DIR" \
-    "$GPU_HOST" -v "$GPU_SOCK" > "$GPU_LOG" 2>&1 &
-  GPU_PID=$!
-  i=0
-  while [ "$i" -lt 100 ]; do
-    if grep -q "listening on" "$GPU_LOG" 2>/dev/null; then
-      break
-    fi
-    if ! kill -0 "$GPU_PID" 2>/dev/null; then
-      echo "ERROR: gpu-host exited early. See $GPU_LOG:" >&2
-      cat "$GPU_LOG" >&2
+case "$GPU_BACKEND" in
+  nativemetal)
+    if [ ! -f "$BUNDLE_NM/NativeAdrenoMetal" ]; then
+      echo "ERROR: NativeAdrenoMetal.bundle not found at $BUNDLE_NM" >&2
       exit 1
     fi
-    sleep 0.1
-    i=$((i + 1))
-  done
-  if ! grep -q "listening on" "$GPU_LOG" 2>/dev/null; then
-    echo "ERROR: gpu-host did not become ready. See $GPU_LOG:" >&2
-    cat "$GPU_LOG" >&2
+    : > "$IDROID_ROOT/System/Library/Extensions/NativeAdrenoMetal.publish"
+    echo "GPU backend: NativeMetal (direct drm/msm on $DRM_NODE, zero Vulkan/Turnip)"
+    GPU_ARGS=(
+      --gpu-nativemetal "$DRM_NODE"
+      --gpu-not cameracaptured
+      --gpu-not SpringBoard
+      --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
+      --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
+      --guest-env RB_DISABLE_GPU=1
+    )
+    ;;
+  turnip)
+    if [ -x "$GPU_HOST" ] && [ -f "$BUNDLE_RGFX/reims-graphics" ]; then
+      echo "GPU backend: Turnip (reims-vgpu / metal2vulkan on $GPU_SOCK)"
+      : > "$GPU_LOG"
+      LOCAL_ICD="$ROOT_DIR/work/runtime/lib/freedreno_icd.json"
+      VK_ICD_DEFAULT="/usr/share/vulkan/icd.d/freedreno_icd.json"
+      if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+        if [ -f "$LOCAL_ICD" ]; then
+          export VK_ICD_FILENAMES="$LOCAL_ICD"
+        elif [ -f "$VK_ICD_DEFAULT" ]; then
+          export VK_ICD_FILENAMES="$VK_ICD_DEFAULT"
+        fi
+      fi
+      echo "Using Vulkan ICD: ${VK_ICD_FILENAMES:-default}"
+      HOME="$LOG_DIR" TMPDIR="$LOG_DIR" \
+        "$GPU_HOST" -v ${IDROID_GPU_HOST_ARGS:-} "$GPU_SOCK" > "$GPU_LOG" 2>&1 &
+      GPU_PID=$!
+      i=0
+      while [ "$i" -lt 100 ]; do
+        if grep -q "listening on" "$GPU_LOG" 2>/dev/null; then
+          break
+        fi
+        if ! kill -0 "$GPU_PID" 2>/dev/null; then
+          echo "ERROR: gpu-host exited early. See $GPU_LOG:" >&2
+          cat "$GPU_LOG" >&2
+          exit 1
+        fi
+        sleep 0.1
+        i=$((i + 1))
+      done
+      if ! grep -q "listening on" "$GPU_LOG" 2>/dev/null; then
+        echo "ERROR: gpu-host did not become ready. See $GPU_LOG:" >&2
+        cat "$GPU_LOG" >&2
+        exit 1
+      fi
+      echo "gpu-host ready (log: $GPU_LOG)"
+      GPU_ARGS=(
+        --gpu "$GPU_SOCK"
+        --gpu-not cameracaptured
+        --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
+        --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
+        --guest-env RB_DISABLE_GPU=1
+        --guest-env CA_DISABLE_COMPUTE_BLUR=1
+      )
+    else
+      echo "WARNING: reims-graphics.bundle or gpu-host missing; falling back to CPU/software mode."
+    fi
+    ;;
+  sw|cpu)
+    echo "GPU backend: CPU/software rendering"
+    ;;
+  *)
+    echo "ERROR: unknown --gpu-backend '$GPU_BACKEND' (expected: turnip, nativemetal, sw)" >&2
     exit 1
-  fi
-  echo "gpu-host ready (log: $GPU_LOG)"
-  GPU_ARGS=(
-    --gpu "$GPU_SOCK"
-    --gpu-not cameracaptured
-    --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
-    --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
-    --guest-env RB_DISABLE_GPU=1
-    --guest-env CA_DISABLE_COMPUTE_BLUR=1
-  )
-else
-  echo "Running iDroid in CPU/software mode (set reims-graphics.bundle in $BUNDLE_DST for GPU)."
-fi
+    ;;
+esac
 
 setsid "$IKERNEL" \
   --root "$IDROID_ROOT" \
@@ -132,7 +273,7 @@ setsid "$IKERNEL" \
   --refresh "$REFRESH_HZ" \
   "${GPU_ARGS[@]}" \
   ${IDROID_EXTRA_ARGS:-} \
-  /sbin/launchd > >(tee -a "$LOG_FILE") 2>&1 &
+  /sbin/launchd >> "$LOG_FILE" 2>&1 < /dev/null &
 IK_PID=$!
 
 "$WAYLAND_DISP" \
@@ -144,7 +285,13 @@ IK_PID=$!
   --window-height "${IDROID_WIN_HEIGHT:-736}" \
   --buffer-scale "${IDROID_SCALE:-2}" \
   --floating \
-  --hz "$REFRESH_HZ" > >(tee -a "$LOG_FILE") 2>&1 &
+  --hz "$REFRESH_HZ" >> "$LOG_FILE" 2>&1 < /dev/null &
 DISP_PID=$!
 
+if [ -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ] && command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT_DIR/track2-idroid-linux/audio-player.py" "$((PANEL_PORT + 1))" >> "$LOG_FILE" 2>&1 < /dev/null &
+  AUDIO_PID=$!
+fi
+
+echo "iDroid running [$GPU_BACKEND] (logs: $LOG_FILE). Press Ctrl+C or close the window to stop."
 wait -n "$IK_PID" "$DISP_PID" 2>/dev/null || true

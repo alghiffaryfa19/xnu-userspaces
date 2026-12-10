@@ -1,0 +1,1134 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 30594a4..b59ef09 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -34,6 +34,7 @@ add_executable(ikernel
+   kernel/ipc.cpp
+   kernel/iosurface.cpp
+   kernel/gpu.cpp
++  kernel/msm_gpu.cpp
+   kernel/shm.cpp
+   kernel/proc.cpp
+   kernel/memobj.cpp
+diff --git a/kernel/bsd_net.cpp b/kernel/bsd_net.cpp
+index 0cbe7f2..c025b8c 100644
+--- a/kernel/bsd_net.cpp
++++ b/kernel/bsd_net.cpp
+@@ -15,6 +15,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <string_view>
++#include <vector>
+ 
+ #include "darwin.h"
+ #include "gen/trap_names.inc"
+@@ -474,6 +475,100 @@ Sys resolve4(const uint64_t* a) {
+     }
+   }
+   close(fd);
++  if (*len == 0) {
++    // Static-safe DNS A-record query using /etc/resolv.conf (no glibc NSS dlopen).
++    std::vector<in_addr> servers;
++    if (FILE* rf = fopen("/etc/resolv.conf", "r")) {
++      char line[256];
++      while (fgets(line, sizeof line, rf)) {
++        char ip[64];
++        if (sscanf(line, "nameserver %63s", ip) == 1) {
++          in_addr sa{};
++          if (inet_pton(AF_INET, ip, &sa) == 1) servers.push_back(sa);
++        }
++      }
++      fclose(rf);
++    }
++    if (servers.empty()) {
++      in_addr fallback{};
++      inet_pton(AF_INET, "1.1.1.1", &fallback);
++      servers.push_back(fallback);
++    }
++
++    uint8_t pkt[512] = {};
++    pkt[0] = 0x12; pkt[1] = 0x34;  // txid
++    pkt[2] = 0x01; pkt[3] = 0x00;  // RD=1
++    pkt[4] = 0x00; pkt[5] = 0x01;  // QDCOUNT=1
++    size_t qoff = 12;
++    size_t i = 0;
++    bool valid_name = true;
++    while (i < a[5]) {
++      size_t dot = i;
++      while (dot < a[5] && name[dot] != '.') ++dot;
++      size_t lbl = dot - i;
++      if (lbl == 0 || lbl > 63 || qoff + 1 + lbl + 5 >= sizeof pkt) {
++        valid_name = false;
++        break;
++      }
++      pkt[qoff++] = static_cast<uint8_t>(lbl);
++      memcpy(pkt + qoff, name + i, lbl);
++      qoff += lbl;
++      i = dot + 1;
++    }
++    if (valid_name) {
++      pkt[qoff++] = 0;
++      pkt[qoff++] = 0; pkt[qoff++] = 1;  // QTYPE=A
++      pkt[qoff++] = 0; pkt[qoff++] = 1;  // QCLASS=IN
++      int ufd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++      if (ufd >= 0) {
++        timeval utv{2, 0};
++        setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof utv);
++        for (const auto& srv : servers) {
++          sockaddr_in dst{};
++          dst.sin_family = AF_INET;
++          dst.sin_port = htons(53);
++          dst.sin_addr = srv;
++          if (sendto(ufd, pkt, qoff, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof dst) !=
++              static_cast<ssize_t>(qoff))
++            continue;
++          uint8_t rsp[512];
++          ssize_t rn = recv(ufd, rsp, sizeof rsp, 0);
++          if (rn < 12 || rsp[0] != 0x12 || rsp[1] != 0x34) continue;
++          uint16_t qd = (rsp[4] << 8) | rsp[5];
++          uint16_t an = (rsp[6] << 8) | rsp[7];
++          size_t off = 12;
++          auto skip_name = [&](size_t& p) -> bool {
++            for (int guard = 0; guard < 128 && p < static_cast<size_t>(rn); ++guard) {
++              uint8_t c = rsp[p];
++              if (c == 0) { ++p; return true; }
++              if ((c & 0xC0) == 0xC0) { p += 2; return p <= static_cast<size_t>(rn); }
++              p += 1 + c;
++            }
++            return false;
++          };
++          bool ok = true;
++          for (uint16_t q = 0; q < qd && ok; ++q) {
++            ok = skip_name(off) && off + 4 <= static_cast<size_t>(rn);
++            off += 4;
++          }
++          for (uint16_t ans = 0; ans < an && ok && *len + 4 <= cap; ++ans) {
++            if (!skip_name(off) || off + 10 > static_cast<size_t>(rn)) break;
++            uint16_t rtype = (rsp[off] << 8) | rsp[off + 1];
++            uint16_t rdlen = (rsp[off + 8] << 8) | rsp[off + 9];
++            off += 10;
++            if (off + rdlen > static_cast<size_t>(rn)) break;
++            if (rtype == 1 && rdlen == 4) {
++              memcpy(gp<uint8_t>(a[2]) + *len, rsp + off, 4);
++              *len += 4;
++            }
++            off += rdlen;
++          }
++          if (*len > 0) break;
++        }
++        close(ufd);
++      }
++    }
++  }
+   return Sys::ok();
+ }
+ 
+diff --git a/kernel/gpu.cpp b/kernel/gpu.cpp
+index 55884cf..62cb842 100644
+--- a/kernel/gpu.cpp
++++ b/kernel/gpu.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ #include "gpu.h"
++#include "msm_gpu.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -457,7 +458,23 @@ bool use_host(const char* socket_path) {
+   return ok;
+ }
+ 
+-bool present() { return g_present; }
++bool use_nativemetal(const char* drm_path) {
++  return msm_gpu::init(drm_path);
++}
++
++const char* accelerator_name() {
++  return msm_gpu::enabled() ? "AGXAccelerator" : "RgfxAccelerator";
++}
++
++const char* plugin_name() {
++  return msm_gpu::enabled() ? "NativeAdrenoMetal" : "reims-graphics";
++}
++
++const char* plugin_class_name() {
++  return msm_gpu::enabled() ? "NativeAdrenoMetalDevice" : "RgfxMetalDevice";
++}
++
++bool present() { return g_present || msm_gpu::enabled(); }
+ 
+ void keep_from(const char* program) {
+   if (g_nkept < kMaxKept) snprintf(g_kept[g_nkept++], sizeof g_kept[0], "%s", program);
+@@ -472,6 +489,7 @@ bool kept_from_here() {
+ }
+ 
+ int32_t open(uint32_t type) {
++  if (msm_gpu::enabled()) return msm_gpu::open(type);
+   if (!g_present) return kIOReturnUnsupported;
+   if (type == kRgfxClient) {
+     std::lock_guard<std::mutex> hold(g_lock);
+@@ -483,6 +501,7 @@ int32_t open(uint32_t type) {
+ }
+ 
+ void close(uint32_t type) {
++  if (msm_gpu::enabled()) { msm_gpu::close(type); return; }
+   if (type != kRgfxClient) return;
+   std::lock_guard<std::mutex> hold(g_lock);
+   if (g_opens > 0) g_opens--;
+@@ -503,6 +522,7 @@ void close(uint32_t type) {
+ }
+ 
+ void reset() {
++  if (msm_gpu::enabled()) msm_gpu::reset();
+   std::lock_guard<std::mutex> hold(g_lock);
+   g_opens = 0;
+   g_window = 0;  // vm::reset dropped it
+@@ -514,6 +534,7 @@ void reset() {
+ }
+ 
+ void reset_after_fork() {
++  if (msm_gpu::enabled()) msm_gpu::reset_after_fork();
+   // The parent's client is the parent's: its connections are only closed here, which ends
+   // nothing while the parent holds them, and its window's range is free again.
+   new (&g_lock) std::mutex();
+@@ -539,6 +560,7 @@ void reset_after_fork() {
+ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
+                const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
+                std::vector<uint8_t>& struct_out) {
++  if (msm_gpu::enabled()) return msm_gpu::method(type, selector, in, struct_in, struct_out_max, out, struct_out);
+   struct_out.clear();
+   if (!g_present) return kIOReturnUnsupported;
+ 
+diff --git a/kernel/gpu.h b/kernel/gpu.h
+index 253d994..2f983bb 100644
+--- a/kernel/gpu.h
++++ b/kernel/gpu.h
+@@ -22,6 +22,8 @@ namespace idroid::gpu {
+ inline constexpr char kServiceClass[] = "IOAcceleratorES";
+ // The connect type of the bundle's own client on it ('RGFX'): the one whose calls are many.
+ inline constexpr uint32_t kBundleClient = 0x52474658;
++// NativeAdrenoMetal direct drm/msm connect type ('AI' = 0x4149).
++inline constexpr uint32_t kNativeMetalClient = 0x4149;
+ 
+ // --gpu-record FILE (a host path): the device the accelerator answers for. False, with
+ // the reason logged, where the file is not a record this kernel reads.
+@@ -29,6 +31,11 @@ bool use_record(const char* host_path);
+ // --gpu SOCKET: the GPU's host process, at a unix socket's path ("@name": the abstract
+ // namespace). False, with the reason logged, where no host answers there with a device.
+ bool use_host(const char* socket_path);
++// --gpu-nativemetal DRM_NODE: direct Linux drm/msm backend for NativeAdrenoMetal.bundle.
++bool use_nativemetal(const char* drm_path);
++const char* accelerator_name();
++const char* plugin_name();
++const char* plugin_class_name();
+ // Whether there is a device: the registry has the accelerator only then.
+ bool present();
+ // --gpu-not NAME: a program (its file's name) that finds no accelerator, so Metal gives it no
+diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
+index eaf2ade..4d93820 100644
+--- a/kernel/iokit.cpp
++++ b/kernel/iokit.cpp
+@@ -455,21 +455,81 @@ void add_accelerator() {
+     return v;
+   };
+   Node n;
+-  n.name = n.cls = "RgfxAccelerator";
+-  n.chain = {"RgfxAccelerator", gpu::kServiceClass, "IOService", "IORegistryEntry", "OSObject"};
++  n.name = n.cls = gpu::accelerator_name();
++  n.chain = {gpu::accelerator_name(), gpu::kServiceClass, "IOService", "IORegistryEntry", "OSObject"};
+   n.id = top + 1;
+   n.planes = 1;
+   n.props.t = Value::kDict;
+-  n.props.dict = {{"IOClass", str("RgfxAccelerator")},
++  n.props.dict = {{"IOClass", str(gpu::accelerator_name())},
+                   {"IOProviderClass", str("IOResources")},
+                   {"IOMatchCategory", str(gpu::kServiceClass)},
+-                  {"MetalPluginName", str("reims-graphics")},
+-                  {"MetalPluginClassName", str("RgfxMetalDevice")}};
++                  {"MetalPluginName", str(gpu::plugin_name())},
++                  {"MetalPluginClassName", str(gpu::plugin_class_name())}};
+   n.parent = platform;
+   g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+   g_nodes.push_back(std::move(n));
+ }
+ 
++// A hardware keyboard (HID Generic Desktop / Keyboard), cloned from the buttons service so
++// backboardd's HID event system opens it like the others: the host's physical keyboard
++// (usage page 7 keys over the panel link) ends here, and iOS sees an external keyboard.
++void add_keyboard() {
++  int buttons = -1;
++  uint64_t top = 0;
++  for (size_t i = 0; i < g_nodes.size(); ++i) {
++    if (g_nodes[i].id > top) top = g_nodes[i].id;
++    if (buttons >= 0 || g_nodes[i].cls != "IOHIDEventDriver") continue;
++    const Value* p = g_nodes[i].props.get("PrimaryUsagePage");
++    if (p && p->num == 0x0C) buttons = static_cast<int>(i);
++  }
++  if (buttons < 0 || g_nodes[buttons].parent < 0) return;
++  auto num = [](uint64_t n) {
++    Value v;
++    v.t = Value::kNumber;
++    v.num = n;
++    v.bits = 32;
++    return v;
++  };
++  auto str = [](const char* s) {
++    Value v;
++    v.t = Value::kString;
++    v.s = s;
++    return v;
++  };
++  auto boolean = [](bool b) {
++    Value v;
++    v.t = Value::kBool;
++    v.b = b;
++    return v;
++  };
++  Node n = g_nodes[buttons];
++  n.name = "keyboard";
++  n.id = top + 1;
++  n.children.clear();
++  auto set = [&](const char* k, Value v) {
++    for (auto& kv : n.props.dict)
++      if (kv.first == k) { kv.second = std::move(v); return; }
++    n.props.dict.emplace_back(k, std::move(v));
++  };
++  set("Product", str("Keyboard"));
++  set("Transport", str("USB"));
++  set("Built-In", boolean(false));
++  set("ProductID", num(0x0250));
++  set("LocationID", num(0x14100000));
++  set("PrimaryUsagePage", num(0x01));
++  set("PrimaryUsage", num(0x06));
++  Value pair;
++  pair.t = Value::kDict;
++  pair.dict = {{"DeviceUsagePage", num(0x01)}, {"DeviceUsage", num(0x06)}};
++  Value pairs;
++  pairs.t = Value::kArray;
++  pairs.arr = {pair};
++  set("DeviceUsagePairs", pairs);
++  const int parent = n.parent;
++  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
++  g_nodes.push_back(std::move(n));
++}
++
+ void load() {
+   if (g_loaded) return;
+   g_loaded = true;
+@@ -493,6 +553,7 @@ void load() {
+   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
+   add_node(root, -1);
+   add_accelerator();
++  add_keyboard();
+   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
+ }
+ 
+@@ -597,7 +658,7 @@ bool prop_match(const Node& n, const Value& want) {
+ bool matches(int i, const Value& m) {
+   const Node& n = g_nodes[i];
+   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
+-  if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
++  if ((n.cls == "RgfxAccelerator" || n.cls == "AGXAccelerator") && gpu::kept_from_here()) return false;
+   if (const Value* v = m.get("IOProviderClass"))
+     if (!conforms(n, v->s)) return false;
+   if (const Value* v = m.get("IOClass"))
+@@ -1009,6 +1070,7 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
+ // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
+ constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
+ constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
++constexpr uint32_t kUsagePageGenericDesktop = 0x01, kUsagePageKeyboard = 0x07;
+ 
+ struct HidService {
+   int node = -1;
+@@ -1268,7 +1330,10 @@ void input_from_host(const hostlink::Input& in) {
+     } else if (f.source != in.source) return;
+     touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+   } else if (in.kind == hostlink::Input::kKey) {
+-    if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
++    const uint32_t page = in.a >> 16;
++    HidService* d = page == kUsagePageKeyboard ? hid_service_for_page(kUsagePageGenericDesktop)
++                                               : hid_service_for_page(kUsagePageConsumer);
++    if (d) key_from_host(*d, page, in.a & 0xffff, in.b != 0);
+   }
+ }
+ 
+@@ -1697,7 +1762,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+       // The GPU bundle's calls are every frame's: in the log only with the traps.
+       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
+       const bool gpu_call = (event_port || (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
+-                                            g_conns[rq.kobj_data].type == gpu::kBundleClient &&
++                                            (g_conns[rq.kobj_data].type == gpu::kBundleClient ||
++                                             g_conns[rq.kobj_data].type == gpu::kNativeMetalClient) &&
+                                             conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))) &&
+                             !log_on(Log::kTrap);
+       if (kind != Kobj::kIoConnect || (!event_port && rq.kobj_data >= g_conns.size())) {
+diff --git a/kernel/main.cpp b/kernel/main.cpp
+index 69bfa50..cbdef31 100644
+--- a/kernel/main.cpp
++++ b/kernel/main.cpp
+@@ -7,6 +7,7 @@
+ #include <dirent.h>
+ #include <unistd.h>
+ 
++#include <signal.h>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
+   const char* root = nullptr;
+   const char* gpu_record = nullptr;
+   const char* gpu_host = nullptr;
++  const char* gpu_nativemetal = nullptr;
+   const char* scratch = nullptr;
+   int first_pid = -1;
+   const char* envs[64];
+@@ -125,6 +127,7 @@ int main(int argc, char** argv) {
+     }
+     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
+     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
++    else if (!strcmp(argv[i], "--gpu-nativemetal") && i + 1 < argc) gpu_nativemetal = argv[++i];
+     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
+     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
+@@ -160,7 +163,10 @@ int main(int argc, char** argv) {
+   memobj::init();
+   iosurface::init();
+   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
+-  if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
++  if (gpu_nativemetal ? !gpu::use_nativemetal(gpu_nativemetal)
++      : gpu_host      ? !gpu::use_host(gpu_host)
++                      : gpu_record && !gpu::use_record(gpu_record))
++    exit(2);
+   vm::reserve_all();
+   install_signal_handlers();
+   install_seccomp();
+diff --git a/kernel/msm_gpu.cpp b/kernel/msm_gpu.cpp
+new file mode 100644
+index 0000000..f67015d
+--- /dev/null
++++ b/kernel/msm_gpu.cpp
+@@ -0,0 +1,681 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Direct Linux drm/msm (/dev/dri/renderD128) backend for NativeAdrenoMetal.bundle.
++// Answers NativeAdrenoMetal's IOKit DROIDVM_VIRTGPU_* tunnel (open type 0x4149)
++// directly via native Linux drm/msm ioctls and zero-copy GEM mmap.
++
++#include "msm_gpu.h"
++
++#include <drm/drm.h>
++#include <drm/msm_drm.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/uio.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <map>
++#include <mutex>
++#include <vector>
++
++#include "log.h"
++#include "vm.h"
++
++namespace idroid::msm_gpu {
++namespace {
++
++constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xE00002C2);
++constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xE00002C7);
++constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xE00002BD);
++constexpr int32_t kIOReturnError = static_cast<int32_t>(0xE00002BC);
++
++constexpr uint32_t kVirtgpuMethodBase = 0x7200;
++constexpr uint32_t kOpGetParam = 0;
++constexpr uint32_t kOpGetCaps = 1;
++constexpr uint32_t kOpContextInit = 2;
++constexpr uint32_t kOpCreateBlob = 3;
++constexpr uint32_t kOpMap = 4;
++constexpr uint32_t kOpExecbuffer = 5;
++constexpr uint32_t kOpWaitFence = 6;
++constexpr uint32_t kOpGemClose = 8;
++constexpr uint32_t kOpCreateBlobUser = 9;
++
++constexpr uint32_t kCcmdIoctlSimple = 2;
++constexpr uint32_t kCcmdGemNew = 3;
++constexpr uint32_t kCcmdGemSetIova = 4;
++constexpr uint32_t kCcmdGemSetName = 6;
++constexpr uint32_t kCcmdGemSubmit = 7;
++
++constexpr uint32_t kShmemHandle = 0x7fff0001u;
++constexpr uint64_t kShmemBytes = 16384;
++constexpr uint32_t kRspMemOffset = 64;
++
++constexpr uint32_t kMsmBoGuestAlloc = 0x80000000u;
++
++struct Bo {
++  uint32_t gem_handle = 0;
++  uint64_t size = 0;
++  uint64_t mapped_size = 0;
++  uint64_t iova = 0;
++  uint64_t guest_va = 0;      // zero-copy mmap into guest address space
++  uint64_t user_address = 0;  // IOSurface / userptr guest VA (if CREATE_BLOB_USER)
++  void* shadow_ptr = nullptr; // private mmap of GEM BO for user_address sync
++};
++
++struct FenceRec {
++  uint32_t queue_id = 0;
++  uint32_t drm_fence = 0;
++  std::vector<uint32_t> writeback_handles;
++};
++
++bool g_enabled = false;
++std::string g_drm_path;
++
++std::mutex g_lock;
++int g_drm_fd = -1;
++int g_opens = 0;
++uint64_t g_shmem_va = 0;
++uint64_t g_next_fence = 1;
++std::map<uint32_t, Bo> g_bos;
++std::map<uint64_t, FenceRec> g_fences;
++std::atomic<uint64_t> g_submit_count{0};
++
++int drm_ioctl(int fd, unsigned long req, void* arg) {
++  int r;
++  do {
++    r = ioctl(fd, req, arg);
++  } while (r < 0 && errno == EINTR);
++  return r;
++}
++
++uint32_t rd_u32(const uint8_t* p) {
++  uint32_t v;
++  memcpy(&v, p, 4);
++  return v;
++}
++
++uint64_t rd_u64(const uint8_t* p) {
++  uint64_t v;
++  memcpy(&v, p, 8);
++  return v;
++}
++
++void wr_u32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
++void wr_u64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
++
++bool safe_copy_from_guest(void* dst, uint64_t guest_va, size_t len) {
++  if (!len || !vm::range_in_guest(guest_va, len)) return false;
++  iovec local{dst, len};
++  iovec remote{reinterpret_cast<void*>(guest_va), len};
++  ssize_t n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
++  return n == static_cast<ssize_t>(len);
++}
++
++bool safe_copy_to_guest(uint64_t guest_va, const void* src, size_t len) {
++  if (!len || !vm::range_in_guest(guest_va, len)) return false;
++  iovec local{const_cast<void*>(src), len};
++  iovec remote{reinterpret_cast<void*>(guest_va), len};
++  ssize_t n = process_vm_writev(getpid(), &local, 1, &remote, 1, 0);
++  return n == static_cast<ssize_t>(len);
++}
++
++void retire_user_bo(Bo& b) {
++  if (b.shadow_ptr && b.shadow_ptr != MAP_FAILED) {
++    munmap(b.shadow_ptr, b.mapped_size);
++    b.shadow_ptr = nullptr;
++  }
++  b.user_address = 0;
++}
++
++void cleanup_locked(bool close_fd) {
++  for (auto& kv : g_bos) {
++    Bo& b = kv.second;
++    if (b.guest_va) {
++      vm::release(b.guest_va, vm::round_up(b.mapped_size));
++      b.guest_va = 0;
++    }
++    if (b.shadow_ptr && b.shadow_ptr != MAP_FAILED) {
++      munmap(b.shadow_ptr, b.mapped_size);
++      b.shadow_ptr = nullptr;
++    }
++    if (close_fd && g_drm_fd >= 0 && b.gem_handle) {
++      drm_gem_close cl{};
++      cl.handle = b.gem_handle;
++      drm_ioctl(g_drm_fd, DRM_IOCTL_GEM_CLOSE, &cl);
++    }
++  }
++  g_bos.clear();
++  g_fences.clear();
++  if (g_shmem_va) {
++    vm::release(g_shmem_va, kShmemBytes);
++    g_shmem_va = 0;
++  }
++  if (close_fd && g_drm_fd >= 0) {
++    ::close(g_drm_fd);
++  }
++  g_drm_fd = -1;
++  g_opens = 0;
++}
++
++int ensure_drm_locked() {
++  if (g_drm_fd >= 0) return g_drm_fd;
++  g_drm_fd = ::open(g_drm_path.c_str(), O_RDWR | O_CLOEXEC);
++  if (g_drm_fd < 0) {
++    logf("ikernel: msm_gpu: open(%s) failed: %s", g_drm_path.c_str(), strerror(errno));
++  }
++  return g_drm_fd;
++}
++
++int32_t create_gem_bo_locked(uint64_t size, uint64_t iova, uint32_t gem_flags, uint64_t user_address,
++                             uint32_t* out_handle) {
++  int fd = ensure_drm_locked();
++  if (fd < 0) return kIOReturnError;
++
++  const uint64_t alloc_size = ((size ? size : 4096ull) + 4095ull) & ~4095ull;
++  drm_msm_gem_new gn{};
++  gn.size = alloc_size;
++  gn.flags = (gem_flags & ~kMsmBoGuestAlloc);
++  if (!(gn.flags & (MSM_BO_CACHED | MSM_BO_WC | MSM_BO_UNCACHED | MSM_BO_CACHED_COHERENT))) {
++    gn.flags |= MSM_BO_CACHED_COHERENT;
++  }
++  if (drm_ioctl(fd, DRM_IOCTL_MSM_GEM_NEW, &gn) != 0) {
++    // Fallback without CACHED_COHERENT if kernel rejects
++    gn.flags = MSM_BO_WC;
++    if (drm_ioctl(fd, DRM_IOCTL_MSM_GEM_NEW, &gn) != 0) {
++      logf("ikernel: msm_gpu: GEM_NEW(%llu) failed: %s", (unsigned long long)alloc_size, strerror(errno));
++      return kIOReturnNoMemory;
++    }
++  }
++
++  if (iova != 0) {
++    drm_msm_gem_info gi{};
++    gi.handle = gn.handle;
++    gi.info = MSM_INFO_SET_IOVA;
++    gi.value = iova;
++    if (drm_ioctl(fd, DRM_IOCTL_MSM_GEM_INFO, &gi) != 0) {
++      logf("ikernel: msm_gpu: SET_IOVA(h=%u, iova=%#llx) failed: %s", gn.handle,
++           (unsigned long long)iova, strerror(errno));
++      drm_gem_close cl{};
++      cl.handle = gn.handle;
++      drm_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &cl);
++      return kIOReturnError;
++    }
++  }
++
++  Bo bo{};
++  bo.gem_handle = gn.handle;
++  bo.size = size;
++  bo.mapped_size = alloc_size;
++  bo.iova = iova;
++  bo.user_address = user_address;
++
++  if (user_address != 0) {
++    drm_msm_gem_info go{};
++    go.handle = gn.handle;
++    go.info = MSM_INFO_GET_OFFSET;
++    if (drm_ioctl(fd, DRM_IOCTL_MSM_GEM_INFO, &go) == 0) {
++      void* p = mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
++                     static_cast<off_t>(go.value));
++      if (p != MAP_FAILED) {
++        bo.shadow_ptr = p;
++        if (!safe_copy_from_guest(p, user_address, size)) {
++          munmap(p, alloc_size);
++          bo.shadow_ptr = nullptr;
++          bo.user_address = 0;
++        }
++      }
++    }
++  }
++
++  g_bos[gn.handle] = bo;
++  *out_handle = gn.handle;
++  return 0;
++}
++
++int32_t handle_execbuffer_locked(const uint8_t* ccmd, size_t ccmd_len, uint64_t* out_fence) {
++  *out_fence = 0;
++  if (ccmd_len < 16) return kIOReturnBadArgument;
++  int fd = ensure_drm_locked();
++  if (fd < 0) return kIOReturnError;
++
++  const uint32_t cmd = rd_u32(ccmd + 0);
++  switch (cmd) {
++    case kCcmdIoctlSimple: {
++      if (ccmd_len < 20) return kIOReturnBadArgument;
++      const uint32_t ioctl_nr = rd_u32(ccmd + 16);
++      const size_t payload_len = ccmd_len - 20;
++      std::vector<uint8_t> buf(ccmd + 20, ccmd + ccmd_len);
++      int r = drm_ioctl(fd, ioctl_nr, buf.empty() ? nullptr : buf.data());
++      int32_t ret = (r == 0) ? 0 : -errno;
++      if (g_shmem_va) {
++        uint8_t* rsp = reinterpret_cast<uint8_t*>(g_shmem_va + kRspMemOffset);
++        wr_u32(rsp + 4, static_cast<uint32_t>(ret));
++        if ((ioctl_nr & 0x80000000u) && ret == 0 && payload_len > 0 &&
++            kRspMemOffset + 8 + payload_len <= kShmemBytes) {
++          memcpy(rsp + 8, buf.data(), payload_len);
++        }
++        __sync_synchronize();
++      }
++      *out_fence = g_next_fence++;
++      return 0;
++    }
++    case kCcmdGemSetIova: {
++      if (ccmd_len < 28) return kIOReturnBadArgument;
++      const uint64_t iova = rd_u64(ccmd + 16);
++      const uint32_t res_id = rd_u32(ccmd + 24);
++      if (auto it = g_bos.find(res_id); it != g_bos.end()) {
++        drm_msm_gem_info gi{};
++        gi.handle = it->second.gem_handle;
++        gi.info = MSM_INFO_SET_IOVA;
++        gi.value = iova;
++        if (drm_ioctl(fd, DRM_IOCTL_MSM_GEM_INFO, &gi) != 0 && iova != 0) {
++          logf("ikernel: msm_gpu: GEM_SET_IOVA(h=%u, %#llx, sz=%llu) failed: %s", it->second.gem_handle,
++               (unsigned long long)iova, (unsigned long long)it->second.mapped_size, strerror(errno));
++          return kIOReturnError;
++        }
++        it->second.iova = iova;
++      }
++      return 0;
++    }
++    case kCcmdGemSetName: {
++      return 0;
++    }
++    case kCcmdGemSubmit: {
++      if (ccmd_len < 36) return kIOReturnBadArgument;
++      const uint32_t submit_flags = rd_u32(ccmd + 16);
++      const uint32_t queue_id = rd_u32(ccmd + 20);
++      const uint32_t nr_bos = rd_u32(ccmd + 24);
++      const uint32_t nr_cmds = rd_u32(ccmd + 28);
++      const size_t need = 36 + static_cast<size_t>(nr_bos) * 16 + static_cast<size_t>(nr_cmds) * 32;
++      if (ccmd_len < need) return kIOReturnBadArgument;
++
++      std::vector<drm_msm_gem_submit_bo> bos;
++      bos.reserve(g_bos.size() + nr_bos);
++      std::vector<uint32_t> writebacks;
++      std::vector<uint32_t> seen_handles;
++      seen_handles.reserve(nr_bos);
++      const uint8_t* p = ccmd + 36;
++      for (uint32_t i = 0; i < nr_bos; ++i, p += 16) {
++        const uint32_t bflags = rd_u32(p + 0);
++        const uint32_t res_id = rd_u32(p + 4);
++        const uint64_t iova = rd_u64(p + 8);
++        auto it = g_bos.find(res_id);
++        if (it == g_bos.end()) return kIOReturnBadArgument;
++        Bo& b = it->second;
++        if (b.user_address && b.shadow_ptr) {
++          if (safe_copy_from_guest(b.shadow_ptr, b.user_address, b.size)) {
++            writebacks.push_back(res_id);
++          } else {
++            retire_user_bo(b);
++          }
++        }
++        drm_msm_gem_submit_bo sbo{};
++        sbo.flags = bflags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE | MSM_SUBMIT_BO_NO_IMPLICIT);
++        sbo.handle = b.gem_handle;
++        sbo.presumed = iova;
++        bos.push_back(sbo);
++        seen_handles.push_back(res_id);
++      }
++      // Pin any other active BOs with an assigned IOVA (e.g., shaders, textures, IOSurface
++      // render targets referenced directly by IOVA in PM4 without being listed in bos[]).
++      for (auto& kv : g_bos) {
++        const uint32_t res_id = kv.first;
++        Bo& b = kv.second;
++        if (b.iova == 0) continue;
++        if (std::find(seen_handles.begin(), seen_handles.end(), res_id) != seen_handles.end()) {
++          continue;
++        }
++        if (b.user_address && b.shadow_ptr) {
++          if (safe_copy_from_guest(b.shadow_ptr, b.user_address, b.size)) {
++            writebacks.push_back(res_id);
++          } else {
++            retire_user_bo(b);
++          }
++        }
++        drm_msm_gem_submit_bo sbo{};
++        sbo.flags = MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE | MSM_SUBMIT_BO_NO_IMPLICIT;
++        sbo.handle = b.gem_handle;
++        sbo.presumed = b.iova;
++        bos.push_back(sbo);
++      }
++
++      std::vector<drm_msm_gem_submit_cmd> cmds(nr_cmds);
++      for (uint32_t i = 0; i < nr_cmds; ++i, p += 32) {
++        cmds[i].type = rd_u32(p + 0);
++        cmds[i].submit_idx = rd_u32(p + 4);
++        cmds[i].submit_offset = rd_u32(p + 8);
++        cmds[i].size = rd_u32(p + 12);
++        cmds[i].pad = 0;
++        cmds[i].nr_relocs = 0;
++        cmds[i].relocs = 0;
++      }
++
++      drm_msm_gem_submit sub{};
++      sub.flags = MSM_PIPE_3D0 | (submit_flags & MSM_SUBMIT_NO_IMPLICIT);
++      sub.queueid = queue_id;
++      sub.nr_bos = static_cast<uint32_t>(bos.size());
++      sub.nr_cmds = nr_cmds;
++      sub.bos = reinterpret_cast<uint64_t>(bos.data());
++      sub.cmds = reinterpret_cast<uint64_t>(cmds.data());
++
++      if (drm_ioctl(fd, DRM_IOCTL_MSM_GEM_SUBMIT, &sub) != 0) {
++        logf("ikernel: msm_gpu: GEM_SUBMIT(q=%u, bos=%zu, cmds=%u) failed: %s", queue_id,
++             bos.size(), nr_cmds, strerror(errno));
++        return kIOReturnError;
++      }
++
++      const uint64_t hf = g_next_fence++;
++      g_fences[hf] = FenceRec{queue_id, sub.fence, std::move(writebacks)};
++      const uint64_t n = ++g_submit_count;
++      if (n <= 10 || (n % 100) == 0) {
++        logf("ikernel: msm_gpu: submit #%llu ok (q=%u bos=%u->%zu cmds=%u wb=%zu drm_fence=%u)",
++             (unsigned long long)n, queue_id, nr_bos, bos.size(), nr_cmds,
++             g_fences[hf].writeback_handles.size(), sub.fence);
++      }
++      *out_fence = hf;
++      return 0;
++    }
++    default:
++      return kIOReturnUnsupported;
++  }
++}
++
++}  // namespace
++
++bool init(const char* drm_path) {
++  if (!drm_path || !*drm_path) return false;
++  int fd = ::open(drm_path, O_RDWR | O_CLOEXEC);
++  if (fd < 0) {
++    logf("ikernel: --gpu-nativemetal %s: open failed (%s)", drm_path, strerror(errno));
++    return false;
++  }
++  drm_msm_param p{};
++  p.pipe = MSM_PIPE_3D0;
++  p.param = MSM_PARAM_CHIP_ID;
++  if (drm_ioctl(fd, DRM_IOCTL_MSM_GET_PARAM, &p) != 0) {
++    logf("ikernel: --gpu-nativemetal %s: MSM_PARAM_CHIP_ID failed (%s)", drm_path, strerror(errno));
++    ::close(fd);
++    return false;
++  }
++  ::close(fd);
++  g_drm_path = drm_path;
++  g_enabled = true;
++  logf("ikernel: NativeMetal direct drm/msm ready on %s (chip_id=%#llx)", drm_path,
++       (unsigned long long)p.value);
++  return true;
++}
++
++bool enabled() { return g_enabled; }
++
++int32_t open(uint32_t type) {
++  if (!g_enabled) return kIOReturnUnsupported;
++  if (type == kOpenType) {
++    std::lock_guard<std::mutex> hold(g_lock);
++    g_opens++;
++    logf("ikernel: msm_gpu: open(0x4149) opens=%d", g_opens);
++    return 0;
++  }
++  if ((type & 0xffffu) == 1) {
++    logf("ikernel: msm_gpu: open(IOGPU type=%#x)", type);
++    return 0;  // IOGPU base device client
++  }
++  logf("ikernel: msm_gpu: open(unsupported type=%#x)", type);
++  return kIOReturnUnsupported;
++}
++
++void close(uint32_t type) {
++  if (type != kOpenType) return;
++  std::lock_guard<std::mutex> hold(g_lock);
++  if (g_opens > 0) g_opens--;
++  if (g_opens == 0) cleanup_locked(true);
++}
++
++void reset() {
++  std::lock_guard<std::mutex> hold(g_lock);
++  cleanup_locked(true);
++}
++
++void reset_after_fork() {
++  // Child inherits open fd and VA mappings; clear local tracking without closing parent's GEMs.
++  g_bos.clear();
++  g_fences.clear();
++  if (g_drm_fd >= 0) {
++    ::close(g_drm_fd);
++    g_drm_fd = -1;
++  }
++  g_shmem_va = 0;
++  g_opens = 0;
++}
++
++int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
++               const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
++               std::vector<uint8_t>& struct_out) {
++  (void)selector;
++  (void)in;
++  (void)out;
++  struct_out.clear();
++  if (!g_enabled) return kIOReturnUnsupported;
++
++  if (type != kOpenType) {
++    // IOGPU base device client (selector 0 = config 0x40, selector 2 = device info 0x218)
++    if (selector == 2 && struct_out_max == 0x218) {
++      struct_out.assign(0x218, 0);
++      return 0;
++    }
++    if (selector == 0 && struct_out_max == 0x40) {
++      struct_out.assign(0x40, 0);
++      uint64_t mem = 512ull << 20;
++      memcpy(struct_out.data() + 0x20, &mem, 8);
++      return 0;
++    }
++    return kIOReturnUnsupported;
++  }
++
++  if (struct_in.size() < 8) return kIOReturnBadArgument;
++  const uint8_t* raw = reinterpret_cast<const uint8_t*>(struct_in.data());
++  const uint32_t raw_op = rd_u32(raw + 4);
++  if (raw_op == 0xFFFFFFFFu || raw_op < kVirtgpuMethodBase) {
++    return 0;
++  }
++  const uint32_t op = raw_op - kVirtgpuMethodBase;
++  const uint8_t* payload = raw + 8;
++  const size_t plen = struct_in.size() - 8;
++
++  std::lock_guard<std::mutex> hold(g_lock);
++  switch (op) {
++    case kOpGetParam: {
++      if (struct_out_max < 8) return kIOReturnBadArgument;
++      struct_out.assign(8, 0);
++      wr_u64(struct_out.data(), 1);  // ABI_VERSION=1, CREATE_GUEST_HANDLE=1
++      return 0;
++    }
++    case kOpGetCaps: {
++      struct_out.assign(std::min<size_t>(struct_out_max, 256), 0);
++      return 0;
++    }
++    case kOpContextInit: {
++      if (ensure_drm_locked() < 0) return kIOReturnError;
++      if (struct_out_max < 8) return kIOReturnBadArgument;
++      struct_out.assign(8, 0);
++      wr_u32(struct_out.data(), 1);
++      return 0;
++    }
++    case kOpCreateBlob: {
++      // VirtgpuCreateBlob: blob_mem(4), blob_flags(4), size(8), blob_id(8), cmd_size(4), pad(4) = 32
++      if (plen < 32 || struct_out_max < 8) return kIOReturnBadArgument;
++      const uint64_t size = rd_u64(payload + 8);
++      const uint64_t blob_id = rd_u64(payload + 16);
++      const uint32_t cmd_size = rd_u32(payload + 24);
++      struct_out.assign(8, 0);
++      if (blob_id == 0) {
++        if (!g_shmem_va) {
++          uint64_t va = vm::allocate(kShmemBytes);
++          if (!va) return kIOReturnNoMemory;
++          void* p = mmap(reinterpret_cast<void*>(va), kShmemBytes, PROT_READ | PROT_WRITE,
++                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++          if (p == MAP_FAILED) {
++            vm::release(va, kShmemBytes);
++            return kIOReturnNoMemory;
++          }
++          g_shmem_va = va;
++          wr_u32(reinterpret_cast<uint8_t*>(g_shmem_va) + 4, kRspMemOffset);
++        }
++        wr_u32(struct_out.data() + 0, kShmemHandle);
++        wr_u32(struct_out.data() + 4, kShmemHandle);
++        return 0;
++      }
++      uint64_t iova = 0;
++      uint32_t gem_flags = 0;
++      if (cmd_size >= 40 && plen >= 32 + cmd_size) {
++        const uint8_t* ccmd = payload + 32;
++        if (rd_u32(ccmd) == kCcmdGemNew) {
++          iova = rd_u64(ccmd + 16);
++          gem_flags = rd_u32(ccmd + 32);
++        }
++      }
++      uint32_t handle = 0;
++      int32_t r = create_gem_bo_locked(size, iova, gem_flags, 0, &handle);
++      if (r != 0) return r;
++      wr_u32(struct_out.data() + 0, handle);
++      wr_u32(struct_out.data() + 4, handle);
++      return 0;
++    }
++    case kOpCreateBlobUser: {
++      // VirtgpuCreateBlobUser: address(8), size(8), blob_id(8), blob_flags(4), cmd_size(4) = 32
++      if (plen < 32 || struct_out_max < 8) return kIOReturnBadArgument;
++      const uint64_t user_addr = rd_u64(payload + 0);
++      const uint64_t size = rd_u64(payload + 8);
++      const uint32_t cmd_size = rd_u32(payload + 28);
++      uint64_t iova = 0;
++      uint32_t gem_flags = 0;
++      if (cmd_size >= 40 && plen >= 32 + cmd_size) {
++        const uint8_t* ccmd = payload + 32;
++        if (rd_u32(ccmd) == kCcmdGemNew) {
++          iova = rd_u64(ccmd + 16);
++          gem_flags = rd_u32(ccmd + 32);
++        }
++      }
++      uint32_t handle = 0;
++      int32_t r = create_gem_bo_locked(size, iova, gem_flags, user_addr, &handle);
++      if (r != 0) return r;
++      static std::atomic<int> ulog{0};
++      if (ulog.fetch_add(1) < 5) {
++        logf("ikernel: msm_gpu: CreateBlobUser h=%u va=%#llx sz=%llu iova=%#llx", handle,
++             (unsigned long long)user_addr, (unsigned long long)size, (unsigned long long)iova);
++      }
++      struct_out.assign(8, 0);
++      wr_u32(struct_out.data() + 0, handle);
++      wr_u32(struct_out.data() + 4, handle);
++      return 0;
++    }
++    case kOpMap: {
++      if (plen < 4 || struct_out_max < 16) return kIOReturnBadArgument;
++      const uint32_t handle = rd_u32(payload + 0);
++      struct_out.assign(16, 0);
++      if (handle == kShmemHandle) {
++        wr_u64(struct_out.data() + 0, g_shmem_va);
++        wr_u64(struct_out.data() + 8, kShmemBytes);
++        return 0;
++      }
++      auto it = g_bos.find(handle);
++      if (it == g_bos.end()) return kIOReturnBadArgument;
++      Bo& b = it->second;
++      if (!b.guest_va) {
++        int fd = ensure_drm_locked();
++        if (fd < 0) return kIOReturnError;
++        drm_msm_gem_info gi{};
++        gi.handle = b.gem_handle;
++        gi.info = MSM_INFO_GET_OFFSET;
++        if (drm_ioctl(fd, DRM_IOCTL_MSM_GEM_INFO, &gi) != 0) return kIOReturnError;
++        uint64_t vm_len = vm::round_up(b.mapped_size);
++        uint64_t va = vm::allocate(vm_len);
++        if (!va) return kIOReturnNoMemory;
++        void* p = mmap(reinterpret_cast<void*>(va), b.mapped_size, PROT_READ | PROT_WRITE,
++                       MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(gi.value));
++        if (p == MAP_FAILED) {
++          vm::release(va, vm_len);
++          return kIOReturnNoMemory;
++        }
++        b.guest_va = va;
++      }
++      wr_u64(struct_out.data() + 0, b.guest_va);
++      wr_u64(struct_out.data() + 8, b.mapped_size);
++      return 0;
++    }
++    case kOpExecbuffer: {
++      // VirtgpuExecbuffer: flags(4), ring_idx(4), size(4), pad(4) = 16
++      if (plen < 16 || struct_out_max < 8) return kIOReturnBadArgument;
++      const uint32_t ccmd_size = rd_u32(payload + 8);
++      if (plen < 16 + ccmd_size) return kIOReturnBadArgument;
++      uint64_t fence = 0;
++      int32_t r = handle_execbuffer_locked(payload + 16, ccmd_size, &fence);
++      if (r != 0) return r;
++      struct_out.assign(8, 0);
++      wr_u64(struct_out.data(), fence);
++      return 0;
++    }
++    case kOpWaitFence: {
++      // VirtgpuWaitFence: ring_idx(4), pad(4), fence(8), timeout_ns(8) = 24
++      if (plen < 24) return kIOReturnBadArgument;
++      const uint64_t hf = rd_u64(payload + 8);
++      const uint64_t timeout_ns = rd_u64(payload + 16);
++      auto it = g_fences.find(hf);
++      if (it == g_fences.end()) return 0;
++      FenceRec rec = std::move(it->second);
++      g_fences.erase(it);
++      int fd = ensure_drm_locked();
++      if (fd >= 0 && rec.drm_fence != 0) {
++        timespec ts{};
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        uint64_t wait_ns = std::min<uint64_t>(timeout_ns ? timeout_ns : 5000000000ull, 5000000000ull);
++        uint64_t total_ns = static_cast<uint64_t>(ts.tv_nsec) + wait_ns;
++        drm_msm_wait_fence wf{};
++        wf.fence = rec.drm_fence;
++        wf.queueid = rec.queue_id;
++        wf.timeout.tv_sec = ts.tv_sec + static_cast<int64_t>(total_ns / 1000000000ull);
++        wf.timeout.tv_nsec = static_cast<int64_t>(total_ns % 1000000000ull);
++        if (drm_ioctl(fd, DRM_IOCTL_MSM_WAIT_FENCE, &wf) != 0) {
++          logf("ikernel: msm_gpu: WAIT_FENCE(q=%u f=%u) failed: %s", rec.queue_id, rec.drm_fence,
++               strerror(errno));
++        }
++      }
++      for (uint32_t h : rec.writeback_handles) {
++        auto bit = g_bos.find(h);
++        if (bit != g_bos.end()) {
++          Bo& b = bit->second;
++          if (b.user_address && b.shadow_ptr) {
++            if (!safe_copy_to_guest(b.user_address, b.shadow_ptr, b.size)) {
++              retire_user_bo(b);
++            }
++          }
++        }
++      }
++      return 0;
++    }
++    case kOpGemClose: {
++      if (plen < 4) return kIOReturnBadArgument;
++      const uint32_t handle = rd_u32(payload + 0);
++      if (handle == kShmemHandle) return 0;
++      auto it = g_bos.find(handle);
++      if (it == g_bos.end()) return 0;
++      Bo b = it->second;
++      g_bos.erase(it);
++      if (b.guest_va) vm::release(b.guest_va, vm::round_up(b.mapped_size));
++      if (b.shadow_ptr && b.shadow_ptr != MAP_FAILED) munmap(b.shadow_ptr, b.mapped_size);
++      if (g_drm_fd >= 0 && b.gem_handle) {
++        drm_gem_close cl{};
++        cl.handle = b.gem_handle;
++        drm_ioctl(g_drm_fd, DRM_IOCTL_GEM_CLOSE, &cl);
++      }
++      return 0;
++    }
++    default:
++      return kIOReturnUnsupported;
++  }
++}
++
++}  // namespace idroid::msm_gpu
+diff --git a/kernel/msm_gpu.h b/kernel/msm_gpu.h
+new file mode 100644
+index 0000000..f1f6467
+--- /dev/null
++++ b/kernel/msm_gpu.h
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace idroid::msm_gpu {
++
++inline constexpr uint32_t kOpenType = 0x4149;  // DROIDVM_VIRTGPU_OPEN_TYPE
++
++bool init(const char* drm_path);
++bool enabled();
++
++int32_t open(uint32_t type);
++void close(uint32_t type);
++void reset();
++void reset_after_fork();
++
++int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
++               const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
++               std::vector<uint8_t>& struct_out);
++
++}  // namespace idroid::msm_gpu
+diff --git a/kernel/path.cpp b/kernel/path.cpp
+index 3c8f1c5..d7e1363 100644
+--- a/kernel/path.cpp
++++ b/kernel/path.cpp
+@@ -9,6 +9,7 @@
+ #include <unistd.h>
+ 
+ #include "darwin.h"
++#include <cstdio>
+ #include "log.h"
+ 
+ namespace idroid::path {
