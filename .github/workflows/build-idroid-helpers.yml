@@ -26,9 +26,14 @@ jobs:
           set -euo pipefail
           cd idroid-src
 
-          mkdir -p out/idroid-helpers/iDroidAudio.driver
+          mkdir -p out/idroid-helpers/iDroidAudio.driver out/inc/CoreAudio
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          MAC_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          if [ ! -f "$IOS_SDK/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h" ]; then
+            cp "$MAC_SDK/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h" out/inc/CoreAudio/
+          fi
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -g -Wall -Wno-unused-parameter -bundle \
-            -framework CoreFoundation -framework CoreAudio \
+            -Iout/inc -framework CoreFoundation -framework CoreAudio \
             guest/audio/idroid_audio.c -o out/idroid-helpers/iDroidAudio.driver/iDroidAudio
           rm -rf out/idroid-helpers/iDroidAudio.driver/iDroidAudio.dSYM
           codesign -f -s - out/idroid-helpers/iDroidAudio.driver/iDroidAudio
