@@ -107,6 +107,9 @@ pub fn connect_idroid(
                             break;
                         }
                         let mut g = frame_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.seq == 0 {
+                            eprintln!("xnu-wayland-display: first iDroid frame {w}x{h} seq={seq}");
+                        }
                         if g.bgra.len() != bytes {
                             g.bgra.resize(bytes, 0);
                         }

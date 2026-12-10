@@ -65,12 +65,26 @@ class HttpRangeFile(io.RawIOBase):
         return n
 
 
-def download_member(url: str, data_offset: int, comp_size: int, comp_type: int, expected_crc: int, out_path: pathlib.Path):
+def download_member(zf: zipfile.ZipFile, zip_name: str, url: str, data_offset: int, comp_size: int, comp_type: int, expected_crc: int, out_path: pathlib.Path):
+    if comp_type == zipfile.ZIP_DEFLATED:
+        if out_path.exists():
+            crc = zlib.crc32(out_path.read_bytes()) & 0xFFFFFFFF
+            if crc == expected_crc:
+                print(f"Already exists: {out_path.name}")
+                return
+        print(f"Downloading & inflating {out_path.name} ({comp_size} bytes compressed)...")
+        data = zf.read(zip_name)
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        if crc != expected_crc:
+            raise RuntimeError(f"CRC32 mismatch for {out_path.name}: got 0x{crc:08x}, expected 0x{expected_crc:08x}")
+        out_path.write_bytes(data)
+        print(f"Verified {out_path.name} (CRC32 0x{crc:08x})")
+        return
     if out_path.exists() and comp_type == zipfile.ZIP_STORED and out_path.stat().st_size == comp_size:
         print(f"Already exists: {out_path.name} ({comp_size} bytes)")
         return
     if comp_type != zipfile.ZIP_STORED:
-        raise RuntimeError(f"Expected stored (uncompressed) zip entry for {out_path.name}, got method {comp_type}")
+        raise RuntimeError(f"Unsupported zip method {comp_type} for {out_path.name}")
 
     part = out_path.with_suffix(out_path.suffix + ".part")
     have = part.stat().st_size if part.exists() else 0
@@ -132,7 +146,7 @@ def main() -> int:
         if sig != 0x04034B50:
             raise RuntimeError(f"Bad local header signature for {zip_name}")
         data_offset = info.header_offset + 30 + nlen + xlen
-        download_member(URL_IPSW, data_offset, info.compress_size, info.compress_type, info.CRC, out_dir / out_name)
+        download_member(zf, zip_name, URL_IPSW, data_offset, info.compress_size, info.compress_type, info.CRC, out_dir / out_name)
 
     print("All iDroid firmware members downloaded and verified.")
     return 0

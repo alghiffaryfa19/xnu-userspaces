@@ -24,7 +24,7 @@ use smithay_client_toolkit::{
     },
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::sync::{Arc, Mutex};
 use wayland_client::{
@@ -95,7 +95,7 @@ struct App {
     input_sink: Option<InputSink>,
     pointer_pos: (i32, i32),
     pointer_pressed: Option<u32>,
-    active_touches: HashSet<i32>,
+    active_touches: HashMap<i32, (i32, i32)>,
 }
 
 impl App {
@@ -142,9 +142,13 @@ impl App {
 
         let updated = self.source.fill_frame(self.width, self.height, stride, canvas);
         surface.set_buffer_scale(self.buffer_scale as i32);
-        if updated {
+        if updated || !self.direct_presented {
+            if !updated {
+                canvas.fill(0);
+            }
             surface.damage_buffer(0, 0, self.width as i32, self.height as i32);
             let _ = buffer.attach_to(surface);
+            self.direct_presented = true;
         }
         surface.frame(qh, surface.clone());
         surface.commit();
@@ -472,13 +476,14 @@ impl TouchHandler for App {
         id: i32,
         position: (f64, f64),
     ) {
-        self.active_touches.insert(id);
+        let pos = (position.0 as i32, position.1 as i32);
+        self.active_touches.insert(id, pos);
         self.emit_input(InputEvent {
             kind: InputKind::TouchDown,
             flags: 0,
             id: id as u32,
-            x: position.0 as i32,
-            y: position.1 as i32,
+            x: pos.0,
+            y: pos.1,
             value: 1,
             extra: 0,
         });
@@ -493,13 +498,13 @@ impl TouchHandler for App {
         _time: u32,
         id: i32,
     ) {
-        self.active_touches.remove(&id);
+        let (x, y) = self.active_touches.remove(&id).unwrap_or((0, 0));
         self.emit_input(InputEvent {
             kind: InputKind::TouchUp,
             flags: 0,
             id: id as u32,
-            x: 0,
-            y: 0,
+            x,
+            y,
             value: 0,
             extra: 0,
         });
@@ -514,12 +519,14 @@ impl TouchHandler for App {
         id: i32,
         position: (f64, f64),
     ) {
+        let pos = (position.0 as i32, position.1 as i32);
+        self.active_touches.insert(id, pos);
         self.emit_input(InputEvent {
             kind: InputKind::TouchMotion,
             flags: 0,
             id: id as u32,
-            x: position.0 as i32,
-            y: position.1 as i32,
+            x: pos.0,
+            y: pos.1,
             value: 0,
             extra: 0,
         });
@@ -547,14 +554,14 @@ impl TouchHandler for App {
     }
 
     fn cancel(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch) {
-        let ids: Vec<i32> = self.active_touches.drain().collect();
-        for id in ids {
+        let touches: Vec<(i32, (i32, i32))> = self.active_touches.drain().collect();
+        for (id, (x, y)) in touches {
             self.emit_input(InputEvent {
                 kind: InputKind::TouchUp,
                 flags: 0,
                 id: id as u32,
-                x: 0,
-                y: 0,
+                x,
+                y,
                 value: 0,
                 extra: 0,
             });
@@ -672,7 +679,7 @@ pub fn run_wayland_window(
         input_sink,
         pointer_pos: (0, 0),
         pointer_pressed: None,
-        active_touches: HashSet::new(),
+        active_touches: HashMap::new(),
     };
 
     let start = std::time::Instant::now();
