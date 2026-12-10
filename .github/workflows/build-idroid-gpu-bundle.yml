@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "macOS runner (macos-26 has Xcode 26/iOS 26+ SDK; macos-15 has Xcode 16.4/iOS 18.5 SDK)"
+        description: "macOS runner (macos-26 has Xcode 26/iOS 26.5 SDK; macos-15 has Xcode 16.4/iOS 18.5 SDK)"
         required: false
         default: "macos-26"
         type: choice
@@ -21,7 +21,6 @@ jobs:
           set -euo pipefail
           git clone --depth 1 https://github.com/tiann/iDroid.git idroid-src
           cd idroid-src
-          # Only reims-vgpu is needed for the guest Metal bundle
           mkdir -p work/src/reims-vgpu
           git -C work/src/reims-vgpu init -q
           git -C work/src/reims-vgpu remote add origin https://github.com/steelbrain/reims-vgpu
@@ -29,15 +28,73 @@ jobs:
           git -C work/src/reims-vgpu checkout -q --detach FETCH_HEAD
           git -C work/src/reims-vgpu apply --intent-to-add --whitespace=nowarn "$PWD/gpu/patches/reims-vgpu.patch"
 
+      - name: Patch RgfxIOSPrefix.h for iOS < 27 SDKs and fix build-gpu.sh error checking
+        run: |
+          set -euo pipefail
+          cd idroid-src
+          python3 - <<'PY'
+          p = "gpu/bundle/compat/RgfxIOSPrefix.h"
+          s = open(p).read()
+          compat = """
+          #if !defined(__IPHONE_OS_VERSION_MAX_ALLOWED) || __IPHONE_OS_VERSION_MAX_ALLOWED < 270000
+          typedef NSInteger MTLTensorPlaneType;
+          typedef NSInteger MTLForwardProgressUsage;
+          @class MTLTensorBufferAttachments;
+
+          @interface MTLComputePipelineDescriptor (RgfxSdkCompat)
+          @property(nonatomic) MTLForwardProgressUsage forwardProgressUsage;
+          @end
+
+          @interface MTLTextureViewDescriptor (RgfxSdkCompat)
+          @property(nonatomic) float minLOD;
+          @end
+          #endif
+
+          #endif
+          """
+          assert s.rstrip().endswith("#endif")
+          s = s.rstrip()[:-len("#endif")] + compat
+          open(p, "w").write(s)
+
+          b = "scripts/build-gpu.sh"
+          bs = open(b).read()
+          # Fix silent compile failure when grep -c returns 0 (exit 1 under set -e)
+          bs = bs.replace(
+              'echo "FAIL $name $(grep -c \' error: \' "$OBJ/$name.log")"',
+              'echo "FAIL $name $(grep -c \' error: \' "$OBJ/$name.log" || true)"',
+          )
+          open(b, "w").write(bs)
+          PY
+
       - name: Build reims-graphics.bundle (arm64e-apple-ios)
         run: |
           set -euo pipefail
           cd idroid-src
           SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "Using iPhoneOS SDK $SDK_VER"
-          IOS_MIN="$SDK_VER" ./scripts/build-gpu.sh bundle
-          ls -la build/gpu/bundle/reims-graphics.bundle
-          file build/gpu/bundle/reims-graphics.bundle/reims-graphics
+          if ! IOS_MIN="$SDK_VER" ./scripts/build-gpu.sh bundle; then
+            echo "=== Failed compile logs ==="
+            for f in build/gpu/bundle/obj/*.log; do
+              if [ -s "$f" ] && grep -qE "error:|fatal" "$f"; then
+                echo "--- $f ---"
+                cat "$f"
+              fi
+            done
+            exit 1
+          fi
+
+      - name: Verify zero missing Rgfx symbols in reims-graphics
+        run: |
+          set -euo pipefail
+          cd idroid-src
+          BIN=build/gpu/bundle/reims-graphics.bundle/reims-graphics
+          ls -lh "$BIN"
+          file "$BIN"
+          if nm -u "$BIN" | grep -i "rgfx"; then
+            echo "ERROR: Undefined Rgfx symbols found in $BIN!" >&2
+            exit 1
+          fi
+          echo "Verified: 0 undefined Rgfx symbols!"
 
       - name: Package reims-graphics-bundle.zip
         run: |
