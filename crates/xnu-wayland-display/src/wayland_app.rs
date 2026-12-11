@@ -35,6 +35,17 @@ use wayland_client::{
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
+#[derive(Clone, Debug)]
+pub struct DirectFrame {
+    pub surface_id: u32,
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub seq: u32,
+}
+
 pub trait FrameSource: Send {
     /// Fill `dst` (width * height * 4 bytes, XRGB8888 / BGRX8888 little-endian) with the next frame.
     /// Returns `true` if `dst` was updated and should be committed.
@@ -48,6 +59,11 @@ pub trait FrameSource: Send {
     /// Poll whether a new frame arrived in the zero-copy backing memfd.
     fn poll_dirty(&mut self) -> bool {
         false
+    }
+
+    /// Optional multi-surface zero-copy IOSurface frame (iDroid 'IDSH').
+    fn poll_direct_frame(&mut self) -> Option<DirectFrame> {
+        None
     }
 }
 
@@ -76,12 +92,15 @@ struct App {
     output_state: OutputState,
     shm: Shm,
     pool: SlotPool,
-    _viewporter: Option<WpViewporter>,
+    viewporter: Option<WpViewporter>,
     viewport: Option<WpViewport>,
     _direct_pool: Option<wl_shm_pool::WlShmPool>,
     direct_buf: Option<wl_buffer::WlBuffer>,
     direct_size: (u32, u32),
     direct_presented: bool,
+    shm_surfaces: HashMap<u32, (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer, u32, u32, u32, u32)>,
+    active_shm_surface: Option<u32>,
+    zero_copy_logged: bool,
     window: Window,
     width: u32,
     height: u32,
@@ -104,6 +123,110 @@ impl App {
             return;
         }
         let surface = self.window.wl_surface();
+        if self.viewporter.is_some() {
+            if let Some(df) = self.source.poll_direct_frame() {
+                if self.viewport.is_none() {
+                    if let Some(vp) = &self.viewporter {
+                        self.viewport = Some(vp.get_viewport(surface, qh, ()));
+                    }
+                }
+                let need_create = match self.shm_surfaces.get(&df.surface_id) {
+                    Some((_, _, w, h, s, o)) => *w != df.width || *h != df.height || *s != df.stride || *o != df.offset,
+                    None => true,
+                };
+                if need_create {
+                    match std::fs::OpenOptions::new().read(true).write(true).open(&df.path) {
+                        Ok(file) => {
+                            if let Ok(meta) = file.metadata() {
+                                let flen = meta.len() as usize;
+                                let min_len = (df.offset as usize)
+                                    .saturating_add((df.stride as usize).saturating_mul(df.height as usize));
+                                if flen >= min_len && flen <= i32::MAX as usize {
+                                    use std::os::fd::AsFd;
+                                    let pool = self.shm.wl_shm().create_pool(file.as_fd(), flen as i32, qh, ());
+                                    let buf = pool.create_buffer(
+                                        df.offset as i32,
+                                        df.width as i32,
+                                        df.height as i32,
+                                        df.stride as i32,
+                                        wl_shm::Format::Xrgb8888,
+                                        qh,
+                                        (),
+                                    );
+                                    if let Some((old_pool, old_buf, _, _, _, _)) = self.shm_surfaces.insert(
+                                        df.surface_id,
+                                        (pool, buf, df.width, df.height, df.stride, df.offset),
+                                    ) {
+                                        old_buf.destroy();
+                                        old_pool.destroy();
+                                    }
+                                    if self.shm_surfaces.len() > 8 {
+                                        let keep = df.surface_id;
+                                        self.shm_surfaces.retain(|&k, (p, b, _, _, _, _)| {
+                                            if k == keep {
+                                                true
+                                            } else {
+                                                b.destroy();
+                                                p.destroy();
+                                                false
+                                            }
+                                        });
+                                    }
+                                    if !self.zero_copy_logged {
+                                        let scale = self.buffer_scale.max(1);
+                                        let lw = (self.width / scale).max(1);
+                                        let lh = (self.height / scale).max(1);
+                                        eprintln!(
+                                            "xnu-wayland-display: zero-copy IOSurface + wp_viewporter active (surf={} {}x{} -> {}x{} logical)",
+                                            df.surface_id, df.width, df.height, lw, lh
+                                        );
+                                        self.zero_copy_logged = true;
+                                    }
+                                } else {
+                                    eprintln!(
+                                        "xnu-wayland-display: zero-copy shm size mismatch for {}: flen={} min_len={}",
+                                        df.path, flen, min_len
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("xnu-wayland-display: zero-copy open {} failed: {}", df.path, e);
+                        }
+                    }
+                }
+                if let (Some(viewport), Some((_, buf, w, h, _, _))) =
+                    (&self.viewport, self.shm_surfaces.get(&df.surface_id))
+                {
+                    let scale = self.buffer_scale.max(1);
+                    let logical_w = (self.width / scale).max(1);
+                    let logical_h = (self.height / scale).max(1);
+                    self.src_width = *w;
+                    self.src_height = *h;
+                    surface.set_buffer_scale(1);
+                    viewport.set_destination(logical_w as i32, logical_h as i32);
+                    surface.attach(Some(buf), 0, 0);
+                    surface.damage_buffer(0, 0, *w as i32, *h as i32);
+                    self.active_shm_surface = Some(df.surface_id);
+                    self.direct_presented = true;
+                    surface.frame(qh, surface.clone());
+                    surface.commit();
+                    self.frame_pending = true;
+                    return;
+                }
+            } else if self.active_shm_surface.is_some() {
+                if let Some(viewport) = &self.viewport {
+                    let scale = self.buffer_scale.max(1);
+                    let logical_w = (self.width / scale).max(1);
+                    let logical_h = (self.height / scale).max(1);
+                    viewport.set_destination(logical_w as i32, logical_h as i32);
+                }
+                surface.frame(qh, surface.clone());
+                surface.commit();
+                self.frame_pending = true;
+                return;
+            }
+        }
         if let (Some(direct_buf), Some(viewport)) = (&self.direct_buf, &self.viewport) {
             let scale = self.buffer_scale.max(1);
             let logical_w = (self.width / scale).max(1);
@@ -660,12 +783,15 @@ pub fn run_wayland_window(
         output_state: OutputState::new(&globals, &qh),
         shm,
         pool,
-        _viewporter: viewporter,
+        viewporter,
         viewport,
         _direct_pool: direct_pool,
         direct_buf,
         direct_size,
         direct_presented: false,
+        shm_surfaces: HashMap::new(),
+        active_shm_surface: None,
+        zero_copy_logged: false,
         window,
         width,
         height,

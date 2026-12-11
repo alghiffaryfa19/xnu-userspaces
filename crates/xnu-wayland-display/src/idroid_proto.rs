@@ -11,7 +11,7 @@
 //!   'IDKY' (0x594b4449), usage_page, usage, down, 0.
 
 use crate::input_proto::{InputEvent, InputKind};
-use crate::wayland_app::{FrameSource, InputSink};
+use crate::wayland_app::{DirectFrame, FrameSource, InputSink};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,8 @@ const MAGIC_IDPW: u32 = 0x5750_4449; // 'IDPW'
 const MAGIC_IDTC: u32 = 0x4354_4449; // 'IDTC'
 const MAGIC_IDTM: u32 = 0x4d54_4449; // 'IDTM'
 const MAGIC_IDKY: u32 = 0x594b_4449; // 'IDKY'
+const MAGIC_IDZC: u32 = 0x435a_4449; // 'IDZC'
+const MAGIC_IDSH: u32 = 0x4853_4449; // 'IDSH'
 
 #[derive(Default)]
 struct SharedFrame {
@@ -29,11 +31,13 @@ struct SharedFrame {
     height: u32,
     seq: u32,
     bgra: Vec<u8>,
+    direct: Option<DirectFrame>,
 }
 
 pub struct IdroidSource {
     frame: Arc<Mutex<SharedFrame>>,
     last_seq: u32,
+    last_direct_seq: u32,
 }
 
 fn monotonic_ns() -> u64 {
@@ -134,6 +138,11 @@ pub fn connect_idroid(
             };
             let _ = stream.set_nodelay(true);
             eprintln!("xnu-wayland-display: connected to iDroid panel at {addr}");
+            // Request zero-copy IOSurface shm frames ('IDSH') instead of TCP RGBA ('IDFB')
+            let mut zc = [0u8; 20];
+            zc[0..4].copy_from_slice(&MAGIC_IDZC.to_le_bytes());
+            zc[4..8].copy_from_slice(&1u32.to_le_bytes());
+            let _ = stream.write_all(&zc);
             if let Ok(w) = stream.try_clone() {
                 *writer_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
             }
@@ -176,6 +185,42 @@ pub fn connect_idroid(
                         g.width = w;
                         g.height = h;
                         g.seq = seq.wrapping_add(1).max(1);
+                    }
+                    MAGIC_IDSH => {
+                        let w = a;
+                        let h = b;
+                        let seq = c;
+                        let mut ext = [0u8; 16];
+                        if stream.read_exact(&mut ext).is_err() {
+                            break;
+                        }
+                        let surface_id = u32::from_le_bytes(ext[0..4].try_into().unwrap());
+                        let stride = u32::from_le_bytes(ext[4..8].try_into().unwrap());
+                        let offset = u32::from_le_bytes(ext[8..12].try_into().unwrap());
+                        let path_len = u32::from_le_bytes(ext[12..16].try_into().unwrap()) as usize;
+                        if path_len == 0 || path_len > 4096 {
+                            break;
+                        }
+                        let mut pbuf = vec![0u8; path_len];
+                        if stream.read_exact(&mut pbuf).is_err() {
+                            break;
+                        }
+                        if let Ok(path) = String::from_utf8(pbuf) {
+                            let mut g = frame_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            let next_seq = g.direct.as_ref().map(|d| d.seq).unwrap_or(0).wrapping_add(1).max(1);
+                            if g.direct.is_none() {
+                                eprintln!("xnu-wayland-display: first zero-copy iDroid frame {w}x{h} surf={surface_id} seq={seq}");
+                            }
+                            g.direct = Some(DirectFrame {
+                                surface_id,
+                                path,
+                                width: w,
+                                height: h,
+                                stride,
+                                offset,
+                                seq: next_seq,
+                            });
+                        }
                     }
                     MAGIC_IDPW => {
                         eprintln!("xnu-wayland-display: iDroid panel power={a} hz={b}");
@@ -283,10 +328,19 @@ pub fn connect_idroid(
         }
     })));
 
-    (IdroidSource { frame, last_seq: 0 }, input_sink)
+    (IdroidSource { frame, last_seq: 0, last_direct_seq: 0 }, input_sink)
 }
 
 impl FrameSource for IdroidSource {
+    fn poll_direct_frame(&mut self) -> Option<DirectFrame> {
+        let g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        let df = g.direct.as_ref()?;
+        if df.seq == self.last_direct_seq {
+            return None;
+        }
+        self.last_direct_seq = df.seq;
+        Some(df.clone())
+    }
     fn fill_frame(&mut self, width: u32, height: u32, stride: u32, dst: &mut [u8]) -> bool {
         let g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         if g.seq == 0 || g.seq == self.last_seq || g.width == 0 || g.height == 0 {

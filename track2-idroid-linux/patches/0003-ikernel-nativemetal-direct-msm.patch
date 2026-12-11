@@ -10,8 +10,21 @@ index 30594a4..b59ef09 100644
    kernel/shm.cpp
    kernel/proc.cpp
    kernel/memobj.cpp
+diff --git a/kernel/bsd.cpp b/kernel/bsd.cpp
+index eeef626..72bb00a 100644
+--- a/kernel/bsd.cpp
++++ b/kernel/bsd.cpp
+@@ -204,7 +204,7 @@ Sys do_mmap(const uint64_t* a) {
+   // executable mapping would be copied by remap, leaving the code view empty.
+   bool shared = (flags & d::MAP_SHARED_) || (anon && (flags & d::MAP_JIT_));
+   int lflags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE);
+-  if (anon) lflags |= MAP_ANONYMOUS;
++  if (anon) lflags |= MAP_ANONYMOUS | MAP_NORESERVE;
+   if (flags & d::MAP_NORESERVE_) lflags |= MAP_NORESERVE;
+   memobj::on_unmap(addr, len);
+   // Code dyld maps from a file (an app's own frameworks and dylibs: everything not in the shared
 diff --git a/kernel/bsd_net.cpp b/kernel/bsd_net.cpp
-index 0cbe7f2..c025b8c 100644
+index 0cbe7f2..bf83c43 100644
 --- a/kernel/bsd_net.cpp
 +++ b/kernel/bsd_net.cpp
 @@ -15,6 +15,7 @@
@@ -22,7 +35,7 @@ index 0cbe7f2..c025b8c 100644
  
  #include "darwin.h"
  #include "gen/trap_names.inc"
-@@ -474,6 +475,100 @@ Sys resolve4(const uint64_t* a) {
+@@ -474,6 +475,106 @@ Sys resolve4(const uint64_t* a) {
      }
    }
    close(fd);
@@ -46,16 +59,18 @@ index 0cbe7f2..c025b8c 100644
 +      servers.push_back(fallback);
 +    }
 +
++    size_t nlen = a[5];
++    if (nlen > 0 && name[nlen - 1] == '.') --nlen;
 +    uint8_t pkt[512] = {};
 +    pkt[0] = 0x12; pkt[1] = 0x34;  // txid
 +    pkt[2] = 0x01; pkt[3] = 0x00;  // RD=1
 +    pkt[4] = 0x00; pkt[5] = 0x01;  // QDCOUNT=1
 +    size_t qoff = 12;
 +    size_t i = 0;
-+    bool valid_name = true;
-+    while (i < a[5]) {
++    bool valid_name = nlen > 0;
++    while (i < nlen) {
 +      size_t dot = i;
-+      while (dot < a[5] && name[dot] != '.') ++dot;
++      while (dot < nlen && name[dot] != '.') ++dot;
 +      size_t lbl = dot - i;
 +      if (lbl == 0 || lbl > 63 || qoff + 1 + lbl + 5 >= sizeof pkt) {
 +        valid_name = false;
@@ -120,9 +135,63 @@ index 0cbe7f2..c025b8c 100644
 +      }
 +    }
 +  }
++  static std::atomic<int> rlog{0};
++  if (rlog.fetch_add(1) < 30) {
++    logf("ikernel: resolve4(%.*s) -> %zu bytes", static_cast<int>(a[5]), name, *len);
++  }
    return Sys::ok();
  }
  
+diff --git a/kernel/bsd_sysctl.cpp b/kernel/bsd_sysctl.cpp
+index fcb9f32..50c3f3c 100644
+--- a/kernel/bsd_sysctl.cpp
++++ b/kernel/bsd_sysctl.cpp
+@@ -12,6 +12,12 @@
+ #include "log.h"
+ #include "trap.h"
+ 
++namespace idroid {
++extern char g_hw_machine[32];
++extern char g_hw_target[32];
++extern char g_hw_targettype[32];
++}
++
+ namespace idroid::trap {
+ Sys resolve4(const uint64_t* a);
+ namespace {
+@@ -98,8 +104,8 @@ const Entry kEntries[] = {
+     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
+     {"kern.dyld_flags", {0}, [] { return i64(0); }},
+     {"hw.osenvironment", {0}, [] { return str(""); }},
+-    {"hw.target", {0}, [] { return str("D27AP"); }},
+-    {"hw.jetsam_properties_product_type", {0}, [] { return str("D27"); }},
++    {"hw.target", {0}, [] { return str(idroid::g_hw_target); }},
++    {"hw.jetsam_properties_product_type", {0}, [] { return str(idroid::g_hw_targettype); }},
+     {"hw.ephemeral_storage", {0}, [] { return i32(0); }},
+     {"hw.features.allows_security_research", {0}, [] { return i32(0); }},
+     {"security.mac.lockdown_mode_state", {0}, [] { return i32(0); }},
+@@ -108,8 +114,8 @@ const Entry kEntries[] = {
+     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
+     {"kern.bootobjectspath", {0}, [] { return str(""); }},
+     {"kern.memorystatus_level", {0}, [] { return i32(80); }},
+-    {"hw.machine", {6, 1}, [] { return str("iPhone14,7"); }},
+-    {"hw.model", {6, 2}, [] { return str("D27AP"); }},
++    {"hw.machine", {6, 1}, [] { return str(idroid::g_hw_machine); }},
++    {"hw.model", {6, 2}, [] { return str(idroid::g_hw_target); }},
+     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
+     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
+     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
+@@ -133,8 +139,8 @@ const Entry kEntries[] = {
+     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
+     {"hw.tbfrequency", {0}, [] { uint64_t f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return i64(static_cast<int64_t>(f)); }},
+     {"hw.pagesize32", {0}, [] { return i64(16384); }},
+-    {"hw.targettype", {0}, [] { return str("D27"); }},
+-    {"hw.product", {0}, [] { return str("iPhone14,7"); }},
++    {"hw.targettype", {0}, [] { return str(idroid::g_hw_targettype); }},
++    {"hw.product", {0}, [] { return str(idroid::g_hw_machine); }},
+     {"hw.nperflevels", {0}, [] { return i32(1); }},
+     {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
+     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
 diff --git a/kernel/gpu.cpp b/kernel/gpu.cpp
 index 55884cf..62cb842 100644
 --- a/kernel/gpu.cpp
@@ -225,10 +294,113 @@ index 253d994..2f983bb 100644
  // Whether there is a device: the registry has the accelerator only then.
  bool present();
  // --gpu-not NAME: a program (its file's name) that finds no accelerator, so Metal gives it no
+diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
+index f88fd79..606b9e0 100644
+--- a/kernel/hostlink.cpp
++++ b/kernel/hostlink.cpp
+@@ -22,6 +22,8 @@
+ #include <vector>
+ 
+ #include "log.h"
++#include "path.h"
++#include <cstdio>
+ 
+ namespace idroid::hostlink {
+ int g_port = kDefaultPort;
+@@ -34,6 +36,8 @@ constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
+ constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
+ constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
+ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
++constexpr uint32_t kZeroCopyMagic = 0x435a4449;    // 'IDZC'
++constexpr uint32_t kShmFrameMagic = 0x48534449;    // 'IDSH'
+ 
+ pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+ pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+@@ -47,6 +51,7 @@ struct PanelClient {
+   int fd;
+   bool gone = false;  // its connection ended (under g_lock)
+   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
++  bool zero_copy = false;  // send 'IDSH' IOSurface shm metadata instead of 'IDFB' RGBA pixels
+ };
+ std::atomic<InputSink> g_sink{nullptr};
+ std::atomic<bool> g_started{false};
+@@ -101,6 +106,12 @@ void* touch_main(void* arg) {
+       client->host_shown = w[0] == 0;
+       pthread_mutex_unlock(&g_lock);
+       continue;
++    } else if (magic == kZeroCopyMagic) {
++      pthread_mutex_lock(&g_lock);
++      client->zero_copy = w[0] != 0;
++      pthread_cond_broadcast(&g_cond);
++      pthread_mutex_unlock(&g_lock);
++      continue;
+     } else {
+       break;
+     }
+@@ -219,11 +230,32 @@ void* serve_client(void* arg) {
+     // Nothing to read for a client that takes none of the host's pictures, where every change
+     // since was one of those.
+     const bool skip = !client.host_shown && g_changes - seen == g_host_changes - seen_host;
++    const bool zc = client.zero_copy;
+     seen = g_changes;  // changes from here on are another picture
+     seen_host = g_host_changes;
+     pthread_mutex_unlock(&g_lock);
+     if (skip) continue;
+     scanned_at = now_ms();
++    if (zc) {
++      auto lock = g_scanout_lock.load();
++      auto unlock = g_scanout_unlock.load();
++      Picture pic{};
++      if (!lock || !unlock || !lock(&pic)) continue;
++      const uint32_t sid = pic.surface_id;
++      const uint32_t pw = pic.width, ph = pic.height;
++      const uint32_t bpr = static_cast<uint32_t>(pic.bytes_per_row);
++      const uint32_t poff = pic.pixel_offset;
++      unlock();
++      if (sid && pw && ph && bpr) {
++        char spath[path::kMax];
++        int plen = snprintf(spath, sizeof spath, "%s/ios-%u", path::shm_dir(), sid);
++        if (plen > 0 && static_cast<size_t>(plen) < sizeof spath) {
++          uint32_t shdr[8] = {kShmFrameMagic, pw, ph, seen, sid, bpr, poff, static_cast<uint32_t>(plen)};
++          if (!write_all(fd, shdr, sizeof shdr) || !write_all(fd, spath, static_cast<size_t>(plen))) break;
++          continue;
++        }
++      }
++    }
+     uint32_t w = 0, h = 0;
+     uint64_t hash = scan(&out, &w, &h);
+     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
+diff --git a/kernel/hostlink.h b/kernel/hostlink.h
+index 7136830..1acff50 100644
+--- a/kernel/hostlink.h
++++ b/kernel/hostlink.h
+@@ -66,8 +66,10 @@ struct Picture {
+   const uint8_t* bgra;
+   uint32_t width, height;
+   uint64_t bytes_per_row;
++  uint32_t surface_id = 0;
++  uint32_t pixel_offset = 0;
+ };
+-inline constexpr int kMaxFps = 30;
++inline constexpr int kMaxFps = 60;
+ void set_scanout(bool (*lock)(Picture*), void (*unlock)());
+ // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
+ // that takes those too reads it.
 diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
-index eaf2ade..4d93820 100644
+index eaf2ade..e161b83 100644
 --- a/kernel/iokit.cpp
 +++ b/kernel/iokit.cpp
+@@ -59,8 +59,8 @@ constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
+ constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
+ constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrapped keys
+ 
+-// The built-in panel the framebuffer service reports (iPhone14,7).
+-constexpr uint32_t kPanelWidth = 1170, kPanelHeight = 2532, kPanelPpi = 460;
++// The built-in panel the framebuffer service reports (default iPhone14,7; overridable via --panel).
++uint32_t g_panel_width = 1170, g_panel_height = 2532, g_panel_ppi = 460;
+ bool g_panel_on = true;  // as iBoot leaves it, showing the logo
+ 
+ // ---- values (OSObject trees) ---------------------------------------------------------------
 @@ -455,21 +455,81 @@ void add_accelerator() {
      return v;
    };
@@ -333,7 +505,29 @@ index eaf2ade..4d93820 100644
    if (const Value* v = m.get("IOProviderClass"))
      if (!conforms(n, v->s)) return false;
    if (const Value* v = m.get("IOClass"))
-@@ -1009,6 +1070,7 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
+@@ -800,8 +861,9 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool*
+     }
+     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
+     if (!w || !h || w > 8192 || h > 8192 || lay.bytes_per_element != 4) {
+-      ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element", swap_id, surface_id, w, h,
+-           lay.bytes_per_element);
++      logf("ikernel: framebuffer reject: swap %u surface %u is %ux%u bpe=%u bpr=%llu fmt=%#x",
++           swap_id, surface_id, w, h, lay.bytes_per_element,
++           (unsigned long long)lay.bytes_per_row, lay.pixel_format);
+       iosurface::unhold(surface_id);
+       return;
+     }
+@@ -810,7 +872,8 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool*
+       std::lock_guard<std::mutex> hold(g_front.lock);
+       old = g_front.id;
+       g_front.id = surface_id;
+-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row};
++      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row,
++                         surface_id, static_cast<uint32_t>(vm::kPage)};
+     }
+     if (old) iosurface::unhold(old);
+   }
+@@ -1009,6 +1072,7 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
  // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
  constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
  constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
@@ -341,7 +535,17 @@ index eaf2ade..4d93820 100644
  
  struct HidService {
    int node = -1;
-@@ -1268,7 +1330,10 @@ void input_from_host(const hostlink::Input& in) {
+@@ -1167,7 +1231,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
+   // A contact that begins at the rim of the sensor is a finger coming in over the edge
+   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
+   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
+-  constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
++  const float kRimX = 2.0f / 25.4f * g_panel_ppi / g_panel_width;
++  const float kRimY = 2.0f / 25.4f * g_panel_ppi / g_panel_height;
+   // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
+   // recognizers read the flag from each sample, and one that needs some travel before it
+   // begins (the Home gesture from the bottom edge) fails on moves without it.
+@@ -1268,7 +1333,10 @@ void input_from_host(const hostlink::Input& in) {
      } else if (f.source != in.source) return;
      touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
    } else if (in.kind == hostlink::Input::kKey) {
@@ -353,7 +557,7 @@ index eaf2ade..4d93820 100644
    }
  }
  
-@@ -1697,7 +1762,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+@@ -1697,7 +1765,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
        // The GPU bundle's calls are every frame's: in the log only with the traps.
        const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
        const bool gpu_call = (event_port || (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
@@ -363,11 +567,96 @@ index eaf2ade..4d93820 100644
                                              conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))) &&
                              !log_on(Log::kTrap);
        if (kind != Kobj::kIoConnect || (!event_port && rq.kobj_data >= g_conns.size())) {
+@@ -1807,15 +1876,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+           inband_out = static_cast<uint32_t>(so.size());
+         }
+       } else if (cls == "IOMobileFramebufferShim") {
+-        // The panel of iPhone14,7: 1170 x 2532 at 460 ppi. Everything else answers
++        // The built-in panel dimensions and physical size. Everything else answers
+         // success with zeros.
+         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
+-          oscal[0] = kPanelWidth;
+-          oscal[1] = kPanelHeight;
++          oscal[0] = g_panel_width;
++          oscal[1] = g_panel_height;
+         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
+-          oscal[0] = kPanelPpi;
++          oscal[0] = g_panel_ppi;
+         } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: mm, two floats
+-          float mm[2] = {kPanelWidth * 25.4f / kPanelPpi, kPanelHeight * 25.4f / kPanelPpi};
++          float mm[2] = {g_panel_width * 25.4f / g_panel_ppi, g_panel_height * 25.4f / g_panel_ppi};
+           memcpy(obytes.data(), mm, 8);
+         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
+           g_panel_on = scalars[0] != 0;
+@@ -1848,6 +1917,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+           Swap swap;
+           swap.id = ids[0];
+           for (int l = 1; l <= 4 && !swap.surface; ++l) swap.surface = ids[l];
++          static int swap_log = 0;
++          if (swap_log < 5) {
++            ++swap_log;
++            logf("ikernel: SwapEnd #%d inband=%zu id=%u surf=%u (ids=%u,%u,%u,%u)",
++                 swap_log, inband.size(), swap.id, swap.surface, ids[1], ids[2], ids[3], ids[4]);
++          }
+           if (inband.size() >= 0x2d0) {
+             for (int slot = 0; slot < 5; ++slot) {
+               uint32_t ports[2];
+@@ -1921,4 +1996,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+   (void)kIOReturnNoDevice;
+ }
+ 
++void set_panel(uint32_t width, uint32_t height, uint32_t ppi) {
++  if (width >= 320 && height >= 320 && ppi >= 72) {
++    g_panel_width = width;
++    g_panel_height = height;
++    g_panel_ppi = ppi;
++  }
++}
++
+ }  // namespace idroid::iokit
+diff --git a/kernel/iokit.h b/kernel/iokit.h
+index 11e6a91..59bc719 100644
+--- a/kernel/iokit.h
++++ b/kernel/iokit.h
+@@ -22,4 +22,6 @@ uint64_t user_client_trap(const uint64_t* a);
+ // In a fork's child: the display's swaps are shown by a thread of the parent's.
+ void reset_after_fork();
+ 
++void set_panel(uint32_t width, uint32_t height, uint32_t ppi);
++
+ }  // namespace idroid::iokit
+diff --git a/kernel/ipc.cpp b/kernel/ipc.cpp
+index 1ab8b30..be64008 100644
+--- a/kernel/ipc.cpp
++++ b/kernel/ipc.cpp
+@@ -1753,6 +1753,11 @@ int port_deallocate(uint32_t name) {
+ int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
+   IpcHold h;
+   if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return 4;
++  if (right > 4) return 18;  // KERN_INVALID_VALUE
++  if (name == 0 || name == 0xffffffffu) {
++    *refs = 0;
++    return 0;
++  }
+   Entry* e = entry_in(task, name);
+   if (!e) return 15;
+   // An existing name can lack the requested right. WebKit checks SEND, then DEAD_NAME.
+@@ -1769,8 +1774,9 @@ int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
+ 
+ int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
+   IpcHold h;
++  if (name == 0 || name == 0xffffffffu) return 0;
+   Entry* e = entry(name);
+-  if (!e) return name ? 15 : 0;
++  if (!e) return 15;
+   switch (right) {
+     case 0:  // SEND
+       if (e->dead_urefs) {
 diff --git a/kernel/main.cpp b/kernel/main.cpp
-index 69bfa50..cbdef31 100644
+index 69bfa50..68d03fc 100644
 --- a/kernel/main.cpp
 +++ b/kernel/main.cpp
-@@ -7,6 +7,7 @@
+@@ -7,12 +7,14 @@
  #include <dirent.h>
  #include <unistd.h>
  
@@ -375,7 +664,24 @@ index 69bfa50..cbdef31 100644
  #include <cstdio>
  #include <cstdlib>
  #include <cstring>
-@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
+ 
+ #include "gpu.h"
+ #include "hostlink.h"
++#include "iokit.h"
+ #include "commpage.h"
+ #include "loader.h"
+ #include "log.h"
+@@ -30,6 +32,9 @@ using namespace idroid;
+ 
+ namespace idroid {
+ char g_exe_path[1024];
++char g_hw_machine[32] = "iPhone14,7";
++char g_hw_target[32] = "D27AP";
++char g_hw_targettype[32] = "D27";
+ }
+ 
+ namespace {
+@@ -78,6 +83,7 @@ int main(int argc, char** argv) {
    const char* root = nullptr;
    const char* gpu_record = nullptr;
    const char* gpu_host = nullptr;
@@ -383,15 +689,31 @@ index 69bfa50..cbdef31 100644
    const char* scratch = nullptr;
    int first_pid = -1;
    const char* envs[64];
-@@ -125,6 +127,7 @@ int main(int argc, char** argv) {
+@@ -125,7 +131,23 @@ int main(int argc, char** argv) {
      }
      else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
      else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
 +    else if (!strcmp(argv[i], "--gpu-nativemetal") && i + 1 < argc) gpu_nativemetal = argv[++i];
      else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
++    else if (!strcmp(argv[i], "--machine") && i + 1 < argc) {
++      snprintf(g_hw_machine, sizeof g_hw_machine, "%s", argv[++i]);
++    }
++    else if (!strcmp(argv[i], "--target") && i + 1 < argc) {
++      snprintf(g_hw_target, sizeof g_hw_target, "%s", argv[++i]);
++      snprintf(g_hw_targettype, sizeof g_hw_targettype, "%s", g_hw_target);
++      size_t tl = strlen(g_hw_targettype);
++      if (tl > 2 && !strcmp(g_hw_targettype + tl - 2, "AP")) g_hw_targettype[tl - 2] = '\0';
++    }
++    else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
++      unsigned pw = 0, ph = 0, ppi = 264;
++      if (sscanf(argv[++i], "%ux%u@%u", &pw, &ph, &ppi) >= 2) {
++        iokit::set_panel(pw, ph, ppi);
++      }
++    }
      else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
      else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
-@@ -160,7 +163,10 @@ int main(int argc, char** argv) {
+     else usage();
+@@ -160,7 +182,10 @@ int main(int argc, char** argv) {
    memobj::init();
    iosurface::init();
    // A GPU device recorded on a host: the accelerator Metal finds answers for it.
@@ -405,10 +727,10 @@ index 69bfa50..cbdef31 100644
    install_seccomp();
 diff --git a/kernel/msm_gpu.cpp b/kernel/msm_gpu.cpp
 new file mode 100644
-index 0000000..f67015d
+index 0000000..5e1e115
 --- /dev/null
 +++ b/kernel/msm_gpu.cpp
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,728 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Direct Linux drm/msm (/dev/dri/renderD128) backend for NativeAdrenoMetal.bundle.
 +// Answers NativeAdrenoMetal's IOKit DROIDVM_VIRTGPU_* tunnel (open type 0x4149)
@@ -731,28 +1053,6 @@ index 0000000..f67015d
 +        bos.push_back(sbo);
 +        seen_handles.push_back(res_id);
 +      }
-+      // Pin any other active BOs with an assigned IOVA (e.g., shaders, textures, IOSurface
-+      // render targets referenced directly by IOVA in PM4 without being listed in bos[]).
-+      for (auto& kv : g_bos) {
-+        const uint32_t res_id = kv.first;
-+        Bo& b = kv.second;
-+        if (b.iova == 0) continue;
-+        if (std::find(seen_handles.begin(), seen_handles.end(), res_id) != seen_handles.end()) {
-+          continue;
-+        }
-+        if (b.user_address && b.shadow_ptr) {
-+          if (safe_copy_from_guest(b.shadow_ptr, b.user_address, b.size)) {
-+            writebacks.push_back(res_id);
-+          } else {
-+            retire_user_bo(b);
-+          }
-+        }
-+        drm_msm_gem_submit_bo sbo{};
-+        sbo.flags = MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE | MSM_SUBMIT_BO_NO_IMPLICIT;
-+        sbo.handle = b.gem_handle;
-+        sbo.presumed = b.iova;
-+        bos.push_back(sbo);
-+      }
 +
 +      std::vector<drm_msm_gem_submit_cmd> cmds(nr_cmds);
 +      for (uint32_t i = 0; i < nr_cmds; ++i, p += 32) {
@@ -763,6 +1063,75 @@ index 0000000..f67015d
 +        cmds[i].pad = 0;
 +        cmds[i].nr_relocs = 0;
 +        cmds[i].relocs = 0;
++      }
++
++      // Scan PM4 command streams for literal 64-bit IOVAs of user_address BOs so we only
++      // write back render targets actually targeted by this submit (instead of 100+ BOs).
++      uint64_t min_u_iova = UINT64_MAX, max_u_iova = 0;
++      for (const auto& kv : g_bos) {
++        const Bo& b = kv.second;
++        if (b.user_address && b.shadow_ptr && b.iova) {
++          if (b.iova < min_u_iova) min_u_iova = b.iova;
++          if (b.iova + b.mapped_size > max_u_iova) max_u_iova = b.iova + b.mapped_size;
++        }
++      }
++      std::vector<uint64_t> pm4_iovas;
++      bool scanned_pm4 = false;
++      if (min_u_iova < max_u_iova) {
++        for (uint32_t i = 0; i < nr_cmds; ++i) {
++          if (cmds[i].submit_idx >= seen_handles.size()) continue;
++          auto bit = g_bos.find(seen_handles[cmds[i].submit_idx]);
++          if (bit == g_bos.end() || !bit->second.guest_va) continue;
++          const uint64_t off = cmds[i].submit_offset;
++          const uint64_t csz = cmds[i].size;
++          if (off + csz > bit->second.mapped_size || csz < 8) continue;
++          scanned_pm4 = true;
++          const uint8_t* cp = reinterpret_cast<const uint8_t*>(bit->second.guest_va + off);
++          for (uint64_t o = 0; o + 8 <= csz; o += 4) {
++            uint64_t v = rd_u64(cp + o);
++            if (v >= min_u_iova && v < max_u_iova) pm4_iovas.push_back(v);
++          }
++        }
++      }
++      auto iova_in_pm4 = [&](const Bo& b) -> bool {
++        if (!scanned_pm4) return true;
++        const uint64_t lo = b.iova, hi = b.iova + b.mapped_size;
++        for (uint64_t v : pm4_iovas) {
++          if (v >= lo && v < hi) return true;
++        }
++        return false;
++      };
++
++      // Pin any other active BOs with an assigned IOVA (e.g., shaders, textures, IOSurface
++      // render targets referenced directly by IOVA in PM4 without being listed in bos[]).
++      for (auto& kv : g_bos) {
++        const uint32_t res_id = kv.first;
++        Bo& b = kv.second;
++        if (b.iova == 0) continue;
++        if (std::find(seen_handles.begin(), seen_handles.end(), res_id) != seen_handles.end()) {
++          continue;
++        }
++        if (b.user_address && b.shadow_ptr) {
++          const bool is_fb = b.size >= (4ull << 20);
++          // Skip redundant CPU->GPU upload for large display framebuffers (>= 8 MiB) since
++          // GPU renders into them; keep uploading smaller app/UI IOSurfaces.
++          if (b.size < (8ull << 20)) {
++            if (!safe_copy_from_guest(b.shadow_ptr, b.user_address, b.size)) {
++              retire_user_bo(b);
++            }
++          }
++          // Always write back display framebuffers (NativeAdrenoMetal puts RB_MRT_BUF_INFO
++          // inside IB2 indirect buffers, so IB1 scan alone won't see them) plus any BO
++          // directly referenced in IB1.
++          if (b.user_address && (is_fb || iova_in_pm4(b))) {
++            writebacks.push_back(res_id);
++          }
++        }
++        drm_msm_gem_submit_bo sbo{};
++        sbo.flags = MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE | MSM_SUBMIT_BO_NO_IMPLICIT;
++        sbo.handle = b.gem_handle;
++        sbo.presumed = b.iova;
++        bos.push_back(sbo);
 +      }
 +
 +      drm_msm_gem_submit sub{};
@@ -879,7 +1248,7 @@ index 0000000..f67015d
 +    }
 +    if (selector == 0 && struct_out_max == 0x40) {
 +      struct_out.assign(0x40, 0);
-+      uint64_t mem = 512ull << 20;
++      uint64_t mem = 2048ull << 20;
 +      memcpy(struct_out.data() + 0x20, &mem, 8);
 +      return 0;
 +    }
@@ -1132,3 +1501,166 @@ index 3c8f1c5..d7e1363 100644
  #include "log.h"
  
  namespace idroid::path {
+diff --git a/kernel/vm.cpp b/kernel/vm.cpp
+index d130223..a220cd0 100644
+--- a/kernel/vm.cpp
++++ b/kernel/vm.cpp
+@@ -228,9 +228,15 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
+   uint64_t n = round_up(len) / kPage;
+   if (n == 0) return 0;
+   uint64_t step = align / kPage;
++  constexpr uint64_t kBaseP = kGuestLo / kPage;
++  auto align_up_p = [step](uint64_t x) -> uint64_t {
++    if (step <= 1) return x;
++    uint64_t abs_p = x + kBaseP;
++    return ((abs_p + step - 1) / step * step) - kBaseP;
++  };
+   Guard g;
+   auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
+-    uint64_t p = step == 1 ? from : (from + step - 1) / step * step;
++    uint64_t p = align_up_p(from);
+     while (p + n <= to) {
+       uint64_t w = p >> 6;
+       uint64_t bit = p & 63;
+@@ -238,12 +244,12 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
+       if (rem == (~0ull >> bit)) {
+         uint64_t next_p = (w + 1) << 6;
+         while (next_p + n <= to && g_bits[next_p >> 6] == ~0ull) next_p += 64;
+-        p = step == 1 ? next_p : (next_p + step - 1) / step * step;
++        p = align_up_p(next_p);
+         continue;
+       }
+       if (rem & 1) {
+         uint64_t next_p = p + static_cast<uint64_t>(__builtin_ctzll(~rem));
+-        p = step == 1 ? next_p : (next_p + step - 1) / step * step;
++        p = align_up_p(next_p);
+         continue;
+       }
+       uint64_t hit = first_used_in_range(p, n);
+@@ -252,7 +258,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
+         return kGuestLo + p * kPage;
+       }
+       uint64_t next_p = hit + 1;
+-      p = step == 1 ? next_p : (next_p + step - 1) / step * step;
++      p = align_up_p(next_p);
+     }
+     return UINT64_MAX;
+   };
+@@ -313,6 +319,11 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
+     bool heap = is_heap_tag(flags >> 24);
+     uint64_t lo = heap ? kHeapRangeLo : kGuestLo, hi = heap ? kHeapRangeHi : kDefaultRangeEnd;
+     uint64_t hint = (addr >= lo && addr < hi) ? addr : (heap ? kHeapRangeLo : kAllocHint);
++    if (len >= (1ull << 30)) {
++      lo = kGuestLo;
++      hi = kGuestHi;
++      hint = kHeapRangeHi;
++    }
+     addr = allocate(len, hint, align);
+     if (addr && (addr < lo || addr + len > hi)) {  // spilled out of its range
+       mark(addr, len, false);
+@@ -326,8 +337,10 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
+   }
+   if (!(flags & 1)) note_ro_cache_write(addr, len);
+   memobj::on_unmap(addr, len);
+-  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
++  if (mmap(reinterpret_cast<void*>(addr), len, prot,
++           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
+     return 3;
++  }
+   mark(addr, len, true);
+   *addr_io = addr;
+   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,
+diff --git a/tools/fwprep/install.go b/tools/fwprep/install.go
+index 909622b..5d56743 100644
+--- a/tools/fwprep/install.go
++++ b/tools/fwprep/install.go
+@@ -35,10 +35,16 @@ func install(args []string) error {
+ 	local := fl.Bool("local-ipsw", false, "read a seekable IPSW on stdin or a passed descriptor")
+ 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
+ 	keep := fl.Bool("keep", false, "keep the images afterwards")
++	sysImgFlag := fl.String("system", systemImage, "system rootfs .dmg.aea filename")
++	crxImgFlag := fl.String("cryptex", cryptexImage, "OS cryptex .dmg.aea filename")
++	dtFlag := fl.String("devicetree", deviceTree, "DeviceTree .im4p filename")
+ 	fl.Parse(args)
+ 	if *firmware == "" || *root == "" || *ikernel == "" {
+ 		usage()
+ 	}
++	sysImg := *sysImgFlag
++	crxImg := *crxImgFlag
++	dtName := *dtFlag
+ 	img := func(name string) string { return filepath.Join(*firmware, name) }
+ 	open := func(name string) (*image, error) { return openImage(img(name)) }
+ 	if *local {
+@@ -81,7 +87,7 @@ func install(args []string) error {
+ 
+ 	// The System volume, with what restore leaves of the Data volume under private/var.
+ 	step("system")
+-	im, err := open(systemImage)
++	im, err := open(sysImg)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -94,7 +100,7 @@ func install(args []string) error {
+ 
+ 	// The OS cryptex, where the System volume's System/Cryptexes/OS points.
+ 	step("cryptex")
+-	im, err = open(cryptexImage)
++	im, err = open(crxImg)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -115,7 +121,7 @@ func install(args []string) error {
+ 	if err := os.MkdirAll(filepath.Dir(reg), 0o755); err != nil {
+ 		return err
+ 	}
+-	treePath := img(deviceTree)
++	treePath := img(dtName)
+ 	if *local {
+ 		treePath += ".local"
+ 	}
+@@ -135,7 +141,7 @@ func install(args []string) error {
+ 		}
+ 	}
+ 	if !*keep && !*local {
+-		for _, name := range []string{systemImage, cryptexImage} {
++		for _, name := range []string{sysImg, crxImg} {
+ 			os.Remove(img(name))
+ 			os.Remove(img(name) + ".key")
+ 		}
+diff --git a/tools/fwprep/registry.go b/tools/fwprep/registry.go
+index 5884528..dfa6725 100644
+--- a/tools/fwprep/registry.go
++++ b/tools/fwprep/registry.go
+@@ -442,11 +442,30 @@ func buildRegistry(dt *dtNode) *regNode {
+ 			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+ 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
+ 	}
+-	platform := &regNode{name: "D27AP", class: "AppleARMPE",
++	platName := "D27AP"
++	modelData := []byte("iPhone14,7\x00")
++	compatData := []byte("D27AP\x00iPhone14,7\x00AppleARM\x00")
++	for _, kv := range tree.props {
++		if kv.k == "model" {
++			if b, ok := kv.v.(vData); ok && len(b) > 0 {
++				modelData = b
++			}
++		}
++		if kv.k == "compatible" {
++			if b, ok := kv.v.(vData); ok && len(b) > 0 {
++				compatData = b
++				parts := bytes.Split(b, []byte{0})
++				if len(parts) > 0 && len(parts[0]) > 0 {
++					platName = string(parts[0])
++				}
++			}
++		}
++	}
++	platform := &regNode{name: platName, class: "AppleARMPE",
+ 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
+ 		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
+ 			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
+-			{"model", vData("iPhone14,7\x00")}, {"compatible", vData("D27AP\x00iPhone14,7\x00AppleARM\x00")},
++			{"model", vData(string(modelData))}, {"compatible", vData(string(compatData))},
+ 			{"IOPolledInterface", vStr("")}},
+ 		children: services}
+ 	return &regNode{name: "Root", class: "IORegistryEntry", chain: []string{"IORegistryEntry", "OSObject"}, planes: 3,

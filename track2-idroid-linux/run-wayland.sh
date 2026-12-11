@@ -205,6 +205,8 @@ case "$GPU_BACKEND" in
       --gpu-nativemetal "$DRM_NODE"
       --gpu-not cameracaptured
       --gpu-not SpringBoard
+      --gpu-not com.apple.WebKit.GPU
+      --gpu-not com.apple.WebKit.WebContent
       --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
       --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
       --guest-env RB_DISABLE_GPU=1
