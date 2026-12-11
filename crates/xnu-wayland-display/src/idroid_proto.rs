@@ -12,8 +12,11 @@
 
 use crate::input_proto::{InputEvent, InputKind};
 use crate::wayland_app::{DirectFrame, FrameSource, InputSink};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +27,96 @@ const MAGIC_IDTM: u32 = 0x4d54_4449; // 'IDTM'
 const MAGIC_IDKY: u32 = 0x594b_4449; // 'IDKY'
 const MAGIC_IDZC: u32 = 0x435a_4449; // 'IDZC'
 const MAGIC_IDSH: u32 = 0x4853_4449; // 'IDSH'
+const MAGIC_IDDM: u32 = 0x4d44_4449; // 'IDDM'
+
+enum PanelStream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl PanelStream {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            PanelStream::Tcp(s) => s.try_clone().map(PanelStream::Tcp),
+            PanelStream::Unix(s) => s.try_clone().map(PanelStream::Unix),
+        }
+    }
+
+    fn is_unix(&self) -> bool {
+        matches!(self, PanelStream::Unix(_))
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            PanelStream::Tcp(s) => s.write_all(buf),
+            PanelStream::Unix(s) => s.write_all(buf),
+        }
+    }
+
+    fn read_exact_with_fd(&mut self, buf: &mut [u8], out_fd: &mut Option<OwnedFd>) -> std::io::Result<()> {
+        match self {
+            PanelStream::Tcp(s) => s.read_exact(buf),
+            PanelStream::Unix(s) => {
+                let fd = s.as_raw_fd();
+                let mut offset = 0usize;
+                while offset < buf.len() {
+                    let mut iov = libc::iovec {
+                        iov_base: unsafe { buf.as_mut_ptr().add(offset) } as *mut libc::c_void,
+                        iov_len: buf.len() - offset,
+                    };
+                    let mut cbuf = [0u8; 64];
+                    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+                    msg.msg_iov = &mut iov;
+                    msg.msg_iovlen = 1;
+                    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+                    msg.msg_controllen = cbuf.len() as _;
+                    let r = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+                    if r < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if r == 0 {
+                        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+                    }
+                    unsafe {
+                        let mut cm = libc::CMSG_FIRSTHDR(&msg);
+                        while !cm.is_null() {
+                            if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
+                                let mut got_fd: libc::c_int = -1;
+                                std::ptr::copy_nonoverlapping(
+                                    libc::CMSG_DATA(cm),
+                                    &mut got_fd as *mut libc::c_int as *mut u8,
+                                    std::mem::size_of::<libc::c_int>(),
+                                );
+                                if got_fd >= 0 {
+                                    *out_fd = Some(OwnedFd::from_raw_fd(got_fd));
+                                }
+                            }
+                            cm = libc::CMSG_NXTHDR(&msg, cm);
+                        }
+                    }
+                    offset += r as usize;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct DirectMeta {
+    surface_id: u32,
+    path: String,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    seq: u32,
+    is_dmabuf: bool,
+}
 
 #[derive(Default)]
 struct SharedFrame {
@@ -31,7 +124,8 @@ struct SharedFrame {
     height: u32,
     seq: u32,
     bgra: Vec<u8>,
-    direct: Option<DirectFrame>,
+    direct: Option<DirectMeta>,
+    pending_dmabuf_fds: HashMap<u32, OwnedFd>,
 }
 
 pub struct IdroidSource {
@@ -48,7 +142,7 @@ fn monotonic_ns() -> u64 {
     (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
 }
 
-fn send_touch_packet(stream: &mut TcpStream, finger: u32, phase: u32, x: f32, y: f32) -> std::io::Result<()> {
+fn send_touch_packet(stream: &mut PanelStream, finger: u32, phase: u32, x: f32, y: f32) -> std::io::Result<()> {
     let mut tm = [0u8; 20];
     tm[0..4].copy_from_slice(&MAGIC_IDTM.to_le_bytes());
     tm[4..12].copy_from_slice(&monotonic_ns().to_le_bytes());
@@ -63,7 +157,7 @@ fn send_touch_packet(stream: &mut TcpStream, finger: u32, phase: u32, x: f32, y:
     stream.write_all(&tc)
 }
 
-fn send_key_packet(stream: &mut TcpStream, page: u32, usage: u32, down: bool) -> std::io::Result<()> {
+fn send_key_packet(stream: &mut PanelStream, page: u32, usage: u32, down: bool) -> std::io::Result<()> {
     let mut k = [0u8; 20];
     k[0..4].copy_from_slice(&MAGIC_IDKY.to_le_bytes());
     k[4..8].copy_from_slice(&page.to_le_bytes());
@@ -122,33 +216,52 @@ pub fn connect_idroid(
     log_input: bool,
 ) -> (IdroidSource, InputSink) {
     let frame = Arc::new(Mutex::new(SharedFrame::default()));
-    let writer: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+    let writer: Arc<Mutex<Option<PanelStream>>> = Arc::new(Mutex::new(None));
 
     let frame_bg = Arc::clone(&frame);
     let writer_bg = Arc::clone(&writer);
     std::thread::spawn(move || {
         let mut rgba = Vec::<u8>::new();
         loop {
-            let mut stream = match TcpStream::connect(&addr) {
-                Ok(s) => s,
-                Err(_) => {
-                    std::thread::sleep(Duration::from_millis(200));
-                    continue;
+            let mut stream = if let Some(upath) = addr.strip_prefix("unix:") {
+                match UnixStream::connect(upath) {
+                    Ok(s) => PanelStream::Unix(s),
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                }
+            } else {
+                match TcpStream::connect(&addr) {
+                    Ok(s) => {
+                        let _ = s.set_nodelay(true);
+                        PanelStream::Tcp(s)
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
                 }
             };
-            let _ = stream.set_nodelay(true);
             eprintln!("xnu-wayland-display: connected to iDroid panel at {addr}");
-            // Request zero-copy IOSurface shm frames ('IDSH') instead of TCP RGBA ('IDFB')
+            // Request zero-copy frames: w[0]=1 (IDSH shm), w[1]=1 (IDDM GPU DMA-BUF over Unix socket)
             let mut zc = [0u8; 20];
             zc[0..4].copy_from_slice(&MAGIC_IDZC.to_le_bytes());
             zc[4..8].copy_from_slice(&1u32.to_le_bytes());
+            if stream.is_unix() {
+                zc[8..12].copy_from_slice(&1u32.to_le_bytes());
+            }
             let _ = stream.write_all(&zc);
             if let Ok(w) = stream.try_clone() {
                 *writer_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
             }
 
             let mut hdr = [0u8; 16];
-            while stream.read_exact(&mut hdr).is_ok() {
+            loop {
+                let mut got_fd: Option<OwnedFd> = None;
+                if stream.read_exact_with_fd(&mut hdr, &mut got_fd).is_err() {
+                    break;
+                }
                 let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
                 let a = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
                 let b = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
@@ -165,7 +278,8 @@ pub fn connect_idroid(
                         if rgba.len() != bytes {
                             rgba.resize(bytes, 0);
                         }
-                        if stream.read_exact(&mut rgba).is_err() {
+                        let mut dummy_fd = None;
+                        if stream.read_exact_with_fd(&mut rgba, &mut dummy_fd).is_err() {
                             break;
                         }
                         let mut g = frame_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -191,7 +305,8 @@ pub fn connect_idroid(
                         let h = b;
                         let seq = c;
                         let mut ext = [0u8; 16];
-                        if stream.read_exact(&mut ext).is_err() {
+                        let mut dummy_fd = None;
+                        if stream.read_exact_with_fd(&mut ext, &mut dummy_fd).is_err() {
                             break;
                         }
                         let surface_id = u32::from_le_bytes(ext[0..4].try_into().unwrap());
@@ -202,7 +317,7 @@ pub fn connect_idroid(
                             break;
                         }
                         let mut pbuf = vec![0u8; path_len];
-                        if stream.read_exact(&mut pbuf).is_err() {
+                        if stream.read_exact_with_fd(&mut pbuf, &mut dummy_fd).is_err() {
                             break;
                         }
                         if let Ok(path) = String::from_utf8(pbuf) {
@@ -211,7 +326,7 @@ pub fn connect_idroid(
                             if g.direct.is_none() {
                                 eprintln!("xnu-wayland-display: first zero-copy iDroid frame {w}x{h} surf={surface_id} seq={seq}");
                             }
-                            g.direct = Some(DirectFrame {
+                            g.direct = Some(DirectMeta {
                                 surface_id,
                                 path,
                                 width: w,
@@ -219,8 +334,44 @@ pub fn connect_idroid(
                                 stride,
                                 offset,
                                 seq: next_seq,
+                                is_dmabuf: false,
                             });
                         }
+                    }
+                    MAGIC_IDDM => {
+                        let w = a;
+                        let h = b;
+                        let seq = c;
+                        let mut ext = [0u8; 16];
+                        let mut ext_fd: Option<OwnedFd> = None;
+                        if stream.read_exact_with_fd(&mut ext, &mut ext_fd).is_err() {
+                            break;
+                        }
+                        let surface_id = u32::from_le_bytes(ext[0..4].try_into().unwrap());
+                        let stride = u32::from_le_bytes(ext[4..8].try_into().unwrap());
+                        let offset = u32::from_le_bytes(ext[8..12].try_into().unwrap());
+                        let has_fd = u32::from_le_bytes(ext[12..16].try_into().unwrap());
+                        let dmabuf_fd = got_fd.or(ext_fd);
+                        let mut g = frame_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        let next_seq = g.direct.as_ref().map(|d| d.seq).unwrap_or(0).wrapping_add(1).max(1);
+                        if g.direct.is_none() {
+                            eprintln!("xnu-wayland-display: first zero-copy DMA-BUF iDroid frame {w}x{h} surf={surface_id} seq={seq} has_fd={has_fd}");
+                        }
+                        if has_fd != 0 {
+                            if let Some(fd) = dmabuf_fd {
+                                g.pending_dmabuf_fds.insert(surface_id, fd);
+                            }
+                        }
+                        g.direct = Some(DirectMeta {
+                            surface_id,
+                            path: String::new(),
+                            width: w,
+                            height: h,
+                            stride,
+                            offset,
+                            seq: next_seq,
+                            is_dmabuf: true,
+                        });
                     }
                     MAGIC_IDPW => {
                         eprintln!("xnu-wayland-display: iDroid panel power={a} hz={b}");
@@ -333,13 +484,28 @@ pub fn connect_idroid(
 
 impl FrameSource for IdroidSource {
     fn poll_direct_frame(&mut self) -> Option<DirectFrame> {
-        let g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
-        let df = g.direct.as_ref()?;
-        if df.seq == self.last_direct_seq {
+        let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        let dm = g.direct.as_ref()?.clone();
+        if dm.seq == self.last_direct_seq {
             return None;
         }
-        self.last_direct_seq = df.seq;
-        Some(df.clone())
+        self.last_direct_seq = dm.seq;
+        let dmabuf_fd = if dm.is_dmabuf {
+            g.pending_dmabuf_fds.remove(&dm.surface_id)
+        } else {
+            None
+        };
+        Some(DirectFrame {
+            surface_id: dm.surface_id,
+            path: dm.path,
+            width: dm.width,
+            height: dm.height,
+            stride: dm.stride,
+            offset: dm.offset,
+            seq: dm.seq,
+            is_dmabuf: dm.is_dmabuf,
+            dmabuf_fd,
+        })
     }
     fn fill_frame(&mut self, width: u32, height: u32, stride: u32, dst: &mut [u8]) -> bool {
         let g = self.frame.lock().unwrap_or_else(|e| e.into_inner());

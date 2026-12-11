@@ -25,7 +25,7 @@ use smithay_client_toolkit::{
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
 use std::collections::HashMap;
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 use wayland_client::{
     delegate_noop,
@@ -33,9 +33,13 @@ use wayland_client::{
     protocol::{wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch},
     Connection, QueueHandle,
 };
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1::{Flags as DmabufFlags, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct DirectFrame {
     pub surface_id: u32,
     pub path: String,
@@ -44,6 +48,8 @@ pub struct DirectFrame {
     pub stride: u32,
     pub offset: u32,
     pub seq: u32,
+    pub is_dmabuf: bool,
+    pub dmabuf_fd: Option<OwnedFd>,
 }
 
 pub trait FrameSource: Send {
@@ -94,13 +100,16 @@ struct App {
     pool: SlotPool,
     viewporter: Option<WpViewporter>,
     viewport: Option<WpViewport>,
+    dmabuf: Option<ZwpLinuxDmabufV1>,
     _direct_pool: Option<wl_shm_pool::WlShmPool>,
     direct_buf: Option<wl_buffer::WlBuffer>,
     direct_size: (u32, u32),
     direct_presented: bool,
     shm_surfaces: HashMap<u32, (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer, u32, u32, u32, u32)>,
+    dmabuf_surfaces: HashMap<u32, (wl_buffer::WlBuffer, u32, u32, u32)>,
     active_shm_surface: Option<u32>,
     zero_copy_logged: bool,
+    dmabuf_logged: bool,
     window: Window,
     width: u32,
     height: u32,
@@ -128,6 +137,68 @@ impl App {
                 if self.viewport.is_none() {
                     if let Some(vp) = &self.viewporter {
                         self.viewport = Some(vp.get_viewport(surface, qh, ()));
+                    }
+                }
+                if df.is_dmabuf {
+                    if let Some(dmabuf) = &self.dmabuf {
+                        if let Some(fd) = df.dmabuf_fd {
+                            let params = dmabuf.create_params(qh, ());
+                            params.add(fd.as_fd(), 0, df.offset, df.stride, 0, 0);
+                            let buf = params.create_immed(
+                                df.width as i32,
+                                df.height as i32,
+                                drm_fourcc::DrmFourcc::Xrgb8888 as u32,
+                                DmabufFlags::empty(),
+                                qh,
+                                (),
+                            );
+                            params.destroy();
+                            if let Some((old_buf, _, _, _)) =
+                                self.dmabuf_surfaces.insert(df.surface_id, (buf, df.width, df.height, df.stride))
+                            {
+                                old_buf.destroy();
+                            }
+                            if self.dmabuf_surfaces.len() > 8 {
+                                let keep = df.surface_id;
+                                self.dmabuf_surfaces.retain(|&k, (b, _, _, _)| {
+                                    if k == keep {
+                                        true
+                                    } else {
+                                        b.destroy();
+                                        false
+                                    }
+                                });
+                            }
+                            if !self.dmabuf_logged {
+                                let scale = self.buffer_scale.max(1);
+                                let lw = (self.width / scale).max(1);
+                                let lh = (self.height / scale).max(1);
+                                eprintln!(
+                                    "xnu-wayland-display: zero-copy DMA-BUF + wp_viewporter active (surf={} {}x{} -> {}x{} logical)",
+                                    df.surface_id, df.width, df.height, lw, lh
+                                );
+                                self.dmabuf_logged = true;
+                            }
+                        }
+                        if let (Some(viewport), Some((buf, w, h, _))) =
+                            (&self.viewport, self.dmabuf_surfaces.get(&df.surface_id))
+                        {
+                            let scale = self.buffer_scale.max(1);
+                            let logical_w = (self.width / scale).max(1);
+                            let logical_h = (self.height / scale).max(1);
+                            self.src_width = *w;
+                            self.src_height = *h;
+                            surface.set_buffer_scale(1);
+                            viewport.set_destination(logical_w as i32, logical_h as i32);
+                            surface.attach(Some(buf), 0, 0);
+                            surface.damage_buffer(0, 0, *w as i32, *h as i32);
+                            self.active_shm_surface = Some(df.surface_id);
+                            self.direct_presented = true;
+                            surface.frame(qh, surface.clone());
+                            surface.commit();
+                            self.frame_pending = true;
+                            return;
+                        }
                     }
                 }
                 let need_create = match self.shm_surfaces.get(&df.surface_id) {
@@ -710,6 +781,8 @@ delegate_xdg_window!(App);
 delegate_registry!(App);
 delegate_noop!(App: ignore WpViewporter);
 delegate_noop!(App: ignore WpViewport);
+delegate_noop!(App: ignore ZwpLinuxDmabufV1);
+delegate_noop!(App: ignore ZwpLinuxBufferParamsV1);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_buffer::WlBuffer);
 
@@ -752,6 +825,7 @@ pub fn run_wayland_window(
     let logical_h = (height / scale).max(64);
 
     let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+    let dmabuf = globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh, 3..=4, ()).ok();
     let (viewport, direct_pool, direct_buf, direct_size) = if let (Some(vp), Some((fd, mem_len, sw, sh, sstride))) =
         (&viewporter, source.direct_shm())
     {
@@ -785,13 +859,16 @@ pub fn run_wayland_window(
         pool,
         viewporter,
         viewport,
+        dmabuf,
         _direct_pool: direct_pool,
         direct_buf,
         direct_size,
         direct_presented: false,
         shm_surfaces: HashMap::new(),
+        dmabuf_surfaces: HashMap::new(),
         active_shm_surface: None,
         zero_copy_logged: false,
+        dmabuf_logged: false,
         window,
         width,
         height,

@@ -295,53 +295,146 @@ index 253d994..2f983bb 100644
  bool present();
  // --gpu-not NAME: a program (its file's name) that finds no accelerator, so Metal gives it no
 diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
-index f88fd79..606b9e0 100644
+index f88fd79..f23312b 100644
 --- a/kernel/hostlink.cpp
 +++ b/kernel/hostlink.cpp
-@@ -22,6 +22,8 @@
+@@ -10,11 +10,14 @@
+ #include <poll.h>
+ #include <pthread.h>
+ #include <sys/socket.h>
++#include <sys/un.h>
+ #include <unistd.h>
+ 
+ #include <atomic>
+ #include <cerrno>
++#include <cstdio>
+ #include <cstring>
++#include <map>
+ #ifdef __aarch64__
+ #include <arm_neon.h>
+ #endif
+@@ -22,6 +25,8 @@
  #include <vector>
  
  #include "log.h"
++#include "msm_gpu.h"
 +#include "path.h"
-+#include <cstdio>
  
  namespace idroid::hostlink {
  int g_port = kDefaultPort;
-@@ -34,6 +36,8 @@ constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
+@@ -34,6 +39,9 @@ constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
  constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
  constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
  constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 +constexpr uint32_t kZeroCopyMagic = 0x435a4449;    // 'IDZC'
 +constexpr uint32_t kShmFrameMagic = 0x48534449;    // 'IDSH'
++constexpr uint32_t kDmabufFrameMagic = 0x4d444449; // 'IDDM'
  
  pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
  pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
-@@ -47,6 +51,7 @@ struct PanelClient {
+@@ -45,8 +53,11 @@ bool g_power = true;
+ // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
+ struct PanelClient {
    int fd;
++  bool is_unix = false;
    bool gone = false;  // its connection ended (under g_lock)
    bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
 +  bool zero_copy = false;  // send 'IDSH' IOSurface shm metadata instead of 'IDFB' RGBA pixels
++  bool dmabuf = false;     // send 'IDDM' GPU DMA-BUF fd via SCM_RIGHTS when available
  };
  std::atomic<InputSink> g_sink{nullptr};
  std::atomic<bool> g_started{false};
-@@ -101,6 +106,12 @@ void* touch_main(void* arg) {
+@@ -63,6 +74,33 @@ bool write_all(int fd, const void* p, size_t n) {
+   return true;
+ }
+ 
++bool write_with_fd(int sock, const void* p, size_t n, int pass_fd) {
++  if (pass_fd < 0) return write_all(sock, p, n);
++  const uint8_t* b = static_cast<const uint8_t*>(p);
++  iovec iov{const_cast<uint8_t*>(b), n};
++  alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))];
++  memset(cbuf, 0, sizeof cbuf);
++  msghdr msg{};
++  msg.msg_iov = &iov;
++  msg.msg_iovlen = 1;
++  msg.msg_control = cbuf;
++  msg.msg_controllen = sizeof cbuf;
++  cmsghdr* cm = CMSG_FIRSTHDR(&msg);
++  cm->cmsg_level = SOL_SOCKET;
++  cm->cmsg_type = SCM_RIGHTS;
++  cm->cmsg_len = CMSG_LEN(sizeof(int));
++  memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
++  ssize_t w;
++  do {
++    w = sendmsg(sock, &msg, MSG_NOSIGNAL);
++  } while (w < 0 && errno == EINTR);
++  if (w <= 0) return false;
++  if (static_cast<size_t>(w) < n) {
++    return write_all(sock, b + w, n - static_cast<size_t>(w));
++  }
++  return true;
++}
++
+ // Reads the client's input until it closes the connection.
+ void* touch_main(void* arg) {
+   PanelClient* client = static_cast<PanelClient*>(arg);
+@@ -101,6 +139,13 @@ void* touch_main(void* arg) {
        client->host_shown = w[0] == 0;
        pthread_mutex_unlock(&g_lock);
        continue;
 +    } else if (magic == kZeroCopyMagic) {
 +      pthread_mutex_lock(&g_lock);
 +      client->zero_copy = w[0] != 0;
++      client->dmabuf = client->is_unix && w[1] != 0;
 +      pthread_cond_broadcast(&g_cond);
 +      pthread_mutex_unlock(&g_lock);
 +      continue;
      } else {
        break;
      }
-@@ -219,11 +230,32 @@ void* serve_client(void* arg) {
+@@ -129,6 +174,7 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
+   auto unlock = g_scanout_unlock.load();
+   Picture p;
+   if (!lock || !unlock || !lock(&p)) return 0;
++  if (p.surface_id) msm_gpu::flush_surface(p.surface_id);
+   out->resize(static_cast<size_t>(p.width) * p.height * 4);
+   uint8_t* d = out->data();
+   constexpr uint64_t kPrime = 0x100000001b3ull;
+@@ -178,13 +224,25 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
+   return hash ? hash : 1;
+ }
+ 
++struct ClientArg {
++  int fd;
++  bool is_unix;
++};
++
+ // One client, on a thread of its own: it gets the picture as it is now, then every change of
+ // it. Each client's input goes to the one sink.
+ void* serve_client(void* arg) {
+-  PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
++  auto* ca = static_cast<ClientArg*>(arg);
++  PanelClient client{ca->fd, ca->is_unix};
++  delete ca;
+   const int fd = client.fd;
+-  int one = 1;
+-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
++  if (!client.is_unix) {
++    int one = 1;
++    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
++  }
++  std::map<uint32_t, uint32_t> sent_dmabufs;
++  uint64_t fps_window_start = now_ms();
++  uint32_t fps_frames = 0;
+   pthread_mutex_lock(&g_lock);
+   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
+   uint32_t seen_host = g_host_changes;
+@@ -219,11 +277,59 @@ void* serve_client(void* arg) {
      // Nothing to read for a client that takes none of the host's pictures, where every change
      // since was one of those.
      const bool skip = !client.host_shown && g_changes - seen == g_host_changes - seen_host;
 +    const bool zc = client.zero_copy;
++    const bool dm = client.dmabuf;
      seen = g_changes;  // changes from here on are another picture
      seen_host = g_host_changes;
      pthread_mutex_unlock(&g_lock);
@@ -358,6 +451,32 @@ index f88fd79..606b9e0 100644
 +      const uint32_t poff = pic.pixel_offset;
 +      unlock();
 +      if (sid && pw && ph && bpr) {
++        msm_gpu::mark_display_surface(sid);
++        if (dm) {
++          uint32_t bo_handle = 0;
++          int dmabuf_fd = msm_gpu::export_surface_dmabuf(sid, &bo_handle);
++          if (dmabuf_fd >= 0) {
++            auto it = sent_dmabufs.find(sid);
++            const bool need_fd = (it == sent_dmabufs.end() || it->second != bo_handle);
++            uint32_t dhdr[8] = {kDmabufFrameMagic, pw, ph, seen, sid, bpr, 0, need_fd ? 1u : 0u};
++            bool ok = need_fd ? write_with_fd(fd, dhdr, sizeof dhdr, dmabuf_fd)
++                              : write_all(fd, dhdr, sizeof dhdr);
++            close(dmabuf_fd);
++            if (!ok) break;
++            if (need_fd) sent_dmabufs[sid] = bo_handle;
++            ++fps_frames;
++            uint64_t elapsed = scanned_at - fps_window_start;
++            if (elapsed >= 5000 && fps_frames >= 10) {
++              logf("ikernel: display: %.1f fps (%u frames / %llu ms, zero-copy dmabuf)",
++                   (fps_frames * 1000.0) / static_cast<double>(elapsed), fps_frames,
++                   (unsigned long long)elapsed);
++              fps_frames = 0;
++              fps_window_start = scanned_at;
++            }
++            continue;
++          }
++        }
++        msm_gpu::flush_surface(sid);
 +        char spath[path::kMax];
 +        int plen = snprintf(spath, sizeof spath, "%s/ios-%u", path::shm_dir(), sid);
 +        if (plen > 0 && static_cast<size_t>(plen) < sizeof spath) {
@@ -370,6 +489,63 @@ index f88fd79..606b9e0 100644
      uint32_t w = 0, h = 0;
      uint64_t hash = scan(&out, &w, &h);
      if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
+@@ -240,7 +346,45 @@ void* serve_client(void* arg) {
+   return nullptr;
+ }
+ 
++void* listen_unix_main(void*) {
++  char spath[path::kMax];
++  int n = snprintf(spath, sizeof spath, "%s/panel.sock", path::shm_dir());
++  if (n <= 0 || static_cast<size_t>(n) >= sizeof(sockaddr_un::sun_path)) return nullptr;
++  unlink(spath);
++  int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  if (ls < 0) return nullptr;
++  sockaddr_un sa{};
++  sa.sun_family = AF_UNIX;
++  memcpy(sa.sun_path, spath, static_cast<size_t>(n) + 1);
++  if (bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
++    close(ls);
++    return nullptr;
++  }
++  logf("ikernel: panel unix link on %s", spath);
++  while (true) {
++    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
++    if (fd < 0) {
++      if (errno == EINTR) continue;
++      break;
++    }
++    pthread_t thread;
++    auto* ca = new ClientArg{fd, true};
++    if (create_host_thread(&thread, nullptr, serve_client, ca) != 0) {
++      delete ca;
++      close(fd);
++      continue;
++    }
++    pthread_detach(thread);
++  }
++  close(ls);
++  return nullptr;
++}
++
+ void* listen_main(void*) {
++  pthread_t uthread;
++  if (create_host_thread(&uthread, nullptr, listen_unix_main, nullptr) == 0) {
++    pthread_detach(uthread);
++  }
+   int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   int one = 1;
+   setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+@@ -262,7 +406,9 @@ void* listen_main(void*) {
+       break;
+     }
+     pthread_t thread;
+-    if (create_host_thread(&thread, nullptr, serve_client, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
++    auto* ca = new ClientArg{fd, false};
++    if (create_host_thread(&thread, nullptr, serve_client, ca) != 0) {
++      delete ca;
+       close(fd);
+       continue;
+     }
 diff --git a/kernel/hostlink.h b/kernel/hostlink.h
 index 7136830..1acff50 100644
 --- a/kernel/hostlink.h
@@ -625,6 +801,57 @@ index 11e6a91..59bc719 100644
 +void set_panel(uint32_t width, uint32_t height, uint32_t ppi);
 +
  }  // namespace idroid::iokit
+diff --git a/kernel/iosurface.cpp b/kernel/iosurface.cpp
+index 4bcfcb6..7c0f1c1 100644
+--- a/kernel/iosurface.cpp
++++ b/kernel/iosurface.cpp
+@@ -521,4 +521,30 @@ void cpu_reads(uint32_t id) {
+   if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+ }
+ 
++uint32_t id_for_pixel_addr(uint64_t pixel_addr, uint64_t* out_state_addr) {
++  std::lock_guard<std::mutex> hold(g_local_lock);
++  for (const auto& l : g_local) {
++    if (l.addr + kStatePage == pixel_addr) {
++      if (out_state_addr) *out_state_addr = l.addr;
++      return l.id;
++    }
++  }
++  return 0;
++}
++
++bool read_seed(uint32_t id, uint32_t* out_seed) {
++  Local l;
++  if (!local(id, &l)) return false;
++  *out_seed = word(l, kStSeed)->load(std::memory_order_acquire);
++  return true;
++}
++
++bool bump_seed(uint32_t id, uint32_t* out_seed) {
++  Local l;
++  if (!local(id, &l)) return false;
++  uint32_t s = word(l, kStSeed)->fetch_add(1, std::memory_order_acq_rel) + 1;
++  if (out_seed) *out_seed = s;
++  return true;
++}
++
+ }  // namespace idroid::iosurface
+diff --git a/kernel/iosurface.h b/kernel/iosurface.h
+index 84c4cc6..728afd0 100644
+--- a/kernel/iosurface.h
++++ b/kernel/iosurface.h
+@@ -62,4 +62,11 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
+ // panel link's scan of the front buffer): they hold what the GPU drew.
+ void cpu_reads(uint32_t id);
+ 
++// Returns the IOSurface id if `pixel_addr` matches a locally mapped surface's pixel base
++// (state page + kPage), and optionally writes the state-page VA to `out_state_addr`.
++uint32_t id_for_pixel_addr(uint64_t pixel_addr, uint64_t* out_state_addr = nullptr);
++// Fast 0-syscall atomic seed accessors for locally mapped surfaces.
++bool read_seed(uint32_t id, uint32_t* out_seed);
++bool bump_seed(uint32_t id, uint32_t* out_seed = nullptr);
++
+ }  // namespace idroid::iosurface
 diff --git a/kernel/ipc.cpp b/kernel/ipc.cpp
 index 1ab8b30..be64008 100644
 --- a/kernel/ipc.cpp
@@ -727,10 +954,10 @@ index 69bfa50..68d03fc 100644
    install_seccomp();
 diff --git a/kernel/msm_gpu.cpp b/kernel/msm_gpu.cpp
 new file mode 100644
-index 0000000..5e1e115
+index 0000000..105783e
 --- /dev/null
 +++ b/kernel/msm_gpu.cpp
-@@ -0,0 +1,728 @@
+@@ -0,0 +1,826 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Direct Linux drm/msm (/dev/dri/renderD128) backend for NativeAdrenoMetal.bundle.
 +// Answers NativeAdrenoMetal's IOKit DROIDVM_VIRTGPU_* tunnel (open type 0x4149)
@@ -753,8 +980,10 @@ index 0000000..5e1e115
 +#include <atomic>
 +#include <map>
 +#include <mutex>
++#include <set>
 +#include <vector>
 +
++#include "iosurface.h"
 +#include "log.h"
 +#include "vm.h"
 +
@@ -797,6 +1026,12 @@ index 0000000..5e1e115
 +  uint64_t guest_va = 0;      // zero-copy mmap into guest address space
 +  uint64_t user_address = 0;  // IOSurface / userptr guest VA (if CREATE_BLOB_USER)
 +  void* shadow_ptr = nullptr; // private mmap of GEM BO for user_address sync
++  uint32_t surface_id = 0;    // IOSurface id if user_address is an IOSurface
++  uint64_t state_addr = 0;    // IOSurface state page VA (kStSeed at +0xc)
++  uint32_t last_seed = 0;     // last uploaded IOSurface seed
++  bool seed_valid = false;
++  bool gpu_dirty = false;     // GPU rendered since last CPU flush
++  int dmabuf_fd = -1;         // cached PRIME DMA-BUF fd
 +};
 +
 +struct FenceRec {
@@ -815,6 +1050,7 @@ index 0000000..5e1e115
 +uint64_t g_next_fence = 1;
 +std::map<uint32_t, Bo> g_bos;
 +std::map<uint64_t, FenceRec> g_fences;
++std::set<uint32_t> g_display_surfaces;
 +std::atomic<uint64_t> g_submit_count{0};
 +
 +int drm_ioctl(int fd, unsigned long req, void* arg) {
@@ -862,6 +1098,9 @@ index 0000000..5e1e115
 +    b.shadow_ptr = nullptr;
 +  }
 +  b.user_address = 0;
++  b.state_addr = 0;
++  b.seed_valid = false;
++  b.gpu_dirty = false;
 +}
 +
 +void cleanup_locked(bool close_fd) {
@@ -875,6 +1114,10 @@ index 0000000..5e1e115
 +      munmap(b.shadow_ptr, b.mapped_size);
 +      b.shadow_ptr = nullptr;
 +    }
++    if (b.dmabuf_fd >= 0) {
++      ::close(b.dmabuf_fd);
++      b.dmabuf_fd = -1;
++    }
 +    if (close_fd && g_drm_fd >= 0 && b.gem_handle) {
 +      drm_gem_close cl{};
 +      cl.handle = b.gem_handle;
@@ -883,6 +1126,7 @@ index 0000000..5e1e115
 +  }
 +  g_bos.clear();
 +  g_fences.clear();
++  g_display_surfaces.clear();
 +  if (g_shmem_va) {
 +    vm::release(g_shmem_va, kShmemBytes);
 +    g_shmem_va = 0;
@@ -947,6 +1191,14 @@ index 0000000..5e1e115
 +  bo.user_address = user_address;
 +
 +  if (user_address != 0) {
++    bo.surface_id = iosurface::id_for_pixel_addr(user_address, &bo.state_addr);
++    if (bo.surface_id != 0) {
++      uint32_t seed = 0;
++      if (iosurface::read_seed(bo.surface_id, &seed)) {
++        bo.last_seed = seed;
++        bo.seed_valid = true;
++      }
++    }
 +    drm_msm_gem_info go{};
 +    go.handle = gn.handle;
 +    go.info = MSM_INFO_GET_OFFSET;
@@ -959,6 +1211,8 @@ index 0000000..5e1e115
 +          munmap(p, alloc_size);
 +          bo.shadow_ptr = nullptr;
 +          bo.user_address = 0;
++          bo.state_addr = 0;
++          bo.seed_valid = false;
 +        }
 +      }
 +    }
@@ -1111,24 +1365,42 @@ index 0000000..5e1e115
 +        if (std::find(seen_handles.begin(), seen_handles.end(), res_id) != seen_handles.end()) {
 +          continue;
 +        }
++        bool is_display_fb = false;
 +        if (b.user_address && b.shadow_ptr) {
 +          const bool is_fb = b.size >= (4ull << 20);
-+          // Skip redundant CPU->GPU upload for large display framebuffers (>= 8 MiB) since
-+          // GPU renders into them; keep uploading smaller app/UI IOSurfaces.
-+          if (b.size < (8ull << 20)) {
-+            if (!safe_copy_from_guest(b.shadow_ptr, b.user_address, b.size)) {
-+              retire_user_bo(b);
++          is_display_fb = (b.surface_id != 0) && (g_display_surfaces.count(b.surface_id) != 0);
++          // Skip CPU->GPU upload for active display scanout framebuffers (GPU renders into
++          // them). For all other IOSurfaces (including 12 MiB wallpaper from PosterBoard),
++          // upload only when kStSeed changed!
++          if (!is_display_fb) {
++            bool need_upload = true;
++            uint32_t cur_seed = 0;
++            if (b.surface_id && b.seed_valid &&
++                iosurface::read_seed(b.surface_id, &cur_seed)) {
++              if (cur_seed == b.last_seed) {
++                need_upload = false;
++              } else {
++                b.last_seed = cur_seed;
++              }
++            }
++            if (need_upload) {
++              if (!safe_copy_from_guest(b.shadow_ptr, b.user_address, b.size)) {
++                retire_user_bo(b);
++              }
 +            }
 +          }
-+          // Always write back display framebuffers (NativeAdrenoMetal puts RB_MRT_BUF_INFO
-+          // inside IB2 indirect buffers, so IB1 scan alone won't see them) plus any BO
-+          // directly referenced in IB1.
-+          if (b.user_address && (is_fb || iova_in_pm4(b))) {
++          if (is_display_fb) {
++            // Active display scanout surfaces are presented zero-copy via DMA-BUF (or lazily
++            // flushed one-at-a-time on SwapEnd for wl_shm fallback), eliminating 60-84 MB/submit copies.
++            b.gpu_dirty = true;
++          } else if (b.user_address &&
++                     ((is_fb && g_display_surfaces.empty()) || iova_in_pm4(b))) {
 +            writebacks.push_back(res_id);
 +          }
 +        }
 +        drm_msm_gem_submit_bo sbo{};
-+        sbo.flags = MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE | MSM_SUBMIT_BO_NO_IMPLICIT;
++        sbo.flags = MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE |
++                    (is_display_fb ? 0u : MSM_SUBMIT_BO_NO_IMPLICIT);
 +        sbo.handle = b.gem_handle;
 +        sbo.presumed = b.iova;
 +        bos.push_back(sbo);
@@ -1223,6 +1495,7 @@ index 0000000..5e1e115
 +  // Child inherits open fd and VA mappings; clear local tracking without closing parent's GEMs.
 +  g_bos.clear();
 +  g_fences.clear();
++  g_display_surfaces.clear();
 +  if (g_drm_fd >= 0) {
 +    ::close(g_drm_fd);
 +    g_drm_fd = -1;
@@ -1430,6 +1703,12 @@ index 0000000..5e1e115
 +          if (b.user_address && b.shadow_ptr) {
 +            if (!safe_copy_to_guest(b.user_address, b.shadow_ptr, b.size)) {
 +              retire_user_bo(b);
++            } else if (b.surface_id) {
++              uint32_t seed = 0;
++              if (iosurface::bump_seed(b.surface_id, &seed)) {
++                b.last_seed = seed;
++                b.seed_valid = true;
++              }
 +            }
 +          }
 +        }
@@ -1446,6 +1725,7 @@ index 0000000..5e1e115
 +      g_bos.erase(it);
 +      if (b.guest_va) vm::release(b.guest_va, vm::round_up(b.mapped_size));
 +      if (b.shadow_ptr && b.shadow_ptr != MAP_FAILED) munmap(b.shadow_ptr, b.mapped_size);
++      if (b.dmabuf_fd >= 0) ::close(b.dmabuf_fd);
 +      if (g_drm_fd >= 0 && b.gem_handle) {
 +        drm_gem_close cl{};
 +        cl.handle = b.gem_handle;
@@ -1458,13 +1738,58 @@ index 0000000..5e1e115
 +  }
 +}
 +
++void mark_display_surface(uint32_t surface_id) {
++  if (!g_enabled || !surface_id) return;
++  std::lock_guard<std::mutex> hold(g_lock);
++  g_display_surfaces.insert(surface_id);
++}
++
++int export_surface_dmabuf(uint32_t surface_id, uint32_t* out_bo_handle) {
++  if (!g_enabled || !surface_id) return -1;
++  std::lock_guard<std::mutex> hold(g_lock);
++  if (g_drm_fd < 0) return -1;
++  for (auto& kv : g_bos) {
++    Bo& b = kv.second;
++    if (b.surface_id != surface_id || !b.gem_handle) continue;
++    if (b.dmabuf_fd < 0) {
++      drm_prime_handle ph{};
++      ph.handle = b.gem_handle;
++      ph.flags = DRM_CLOEXEC | DRM_RDWR;
++      ph.fd = -1;
++      if (drm_ioctl(g_drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph) != 0 || ph.fd < 0) {
++        logf("ikernel: msm_gpu: PRIME_HANDLE_TO_FD(surf=%u h=%u) failed: %s", surface_id,
++             b.gem_handle, strerror(errno));
++        return -1;
++      }
++      b.dmabuf_fd = ph.fd;
++    }
++    if (out_bo_handle) *out_bo_handle = b.gem_handle;
++    return fcntl(b.dmabuf_fd, F_DUPFD_CLOEXEC, 0);
++  }
++  return -1;
++}
++
++void flush_surface(uint32_t surface_id) {
++  if (!g_enabled || !surface_id) return;
++  std::lock_guard<std::mutex> hold(g_lock);
++  for (auto& kv : g_bos) {
++    Bo& b = kv.second;
++    if (b.surface_id != surface_id || !b.gpu_dirty || !b.user_address || !b.shadow_ptr) continue;
++    if (!safe_copy_to_guest(b.user_address, b.shadow_ptr, b.size)) {
++      retire_user_bo(b);
++    } else {
++      b.gpu_dirty = false;
++    }
++  }
++}
++
 +}  // namespace idroid::msm_gpu
 diff --git a/kernel/msm_gpu.h b/kernel/msm_gpu.h
 new file mode 100644
-index 0000000..f1f6467
+index 0000000..d3ea201
 --- /dev/null
 +++ b/kernel/msm_gpu.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,37 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +
@@ -1487,6 +1812,19 @@ index 0000000..f1f6467
 +int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
 +               const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
 +               std::vector<uint8_t>& struct_out);
++
++// Zero-copy display support:
++// Mark `surface_id` as an active IOMobileFramebuffer scanout surface in this process
++// (so its GEM BO skips CPU writeback and uses implicit DMA-BUF sync).
++void mark_display_surface(uint32_t surface_id);
++
++// Export a dup'd PRIME DMA-BUF fd for the active GEM BO backing `surface_id` (caller closes fd).
++// Returns -1 if no GEM BO backs `surface_id`.
++int export_surface_dmabuf(uint32_t surface_id, uint32_t* out_bo_handle = nullptr);
++
++// Fallback for wl_shm / TCP display clients: flush only `surface_id` from GEM BO to IOSurface
++// if the GPU has rendered into it since the last flush.
++void flush_surface(uint32_t surface_id);
 +
 +}  // namespace idroid::msm_gpu
 diff --git a/kernel/path.cpp b/kernel/path.cpp

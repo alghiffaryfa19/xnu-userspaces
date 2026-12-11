@@ -278,9 +278,10 @@ setsid "$IKERNEL" \
   /sbin/launchd >> "$LOG_FILE" 2>&1 < /dev/null &
 IK_PID=$!
 
+rm -f "$IDROID_ROOT/../.ikernel-shm/panel.sock" 2>/dev/null || true
 "$WAYLAND_DISP" \
   --proto idroid \
-  --idroid-addr "127.0.0.1:$PANEL_PORT" \
+  --idroid-addr "${IDROID_PANEL_ADDR:-unix:$IDROID_ROOT/../.ikernel-shm/panel.sock}" \
   --width "${IDROID_WIDTH:-1170}" \
   --height "${IDROID_HEIGHT:-2532}" \
   --window-width "${IDROID_WIN_WIDTH:-340}" \
