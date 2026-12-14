@@ -27,7 +27,8 @@ const MAGIC_IDTM: u32 = 0x4d54_4449; // 'IDTM'
 const MAGIC_IDKY: u32 = 0x594b_4449; // 'IDKY'
 const MAGIC_IDZC: u32 = 0x435a_4449; // 'IDZC'
 const MAGIC_IDSH: u32 = 0x4853_4449; // 'IDSH'
-const MAGIC_IDDM: u32 = 0x4d44_4449; // 'IDDM'
+const MAGIC_IDDB: u32 = 0x4244_4449; // 'IDDB' (DMA-BUF)
+const MAGIC_IDSR: u32 = 0x5253_4449; // 'IDSR' (sensor rate, 16-byte header)
 
 enum PanelStream {
     Tcp(TcpStream),
@@ -338,7 +339,7 @@ pub fn connect_idroid(
                             });
                         }
                     }
-                    MAGIC_IDDM => {
+                    MAGIC_IDDB => {
                         let w = a;
                         let h = b;
                         let seq = c;
@@ -375,6 +376,9 @@ pub fn connect_idroid(
                     }
                     MAGIC_IDPW => {
                         eprintln!("xnu-wayland-display: iDroid panel power={a} hz={b}");
+                    }
+                    MAGIC_IDSR => {
+                        // Upstream iDroid sensor rate notification (16 bytes total), safe to ignore.
                     }
                     _ => break,
                 }

@@ -26,7 +26,7 @@ jobs:
           set -euo pipefail
           cd idroid-src
 
-          mkdir -p out/idroid-helpers/iDroidAudio.driver out/inc/CoreAudio
+          mkdir -p out/idroid-helpers/iDroidAudio.driver out/idroid-helpers/iDroidAudio-mac.driver/Contents/MacOS out/inc/CoreAudio
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           MAC_SDK="$(xcrun --sdk macosx --show-sdk-path)"
           if [ ! -f "$IOS_SDK/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h" ]; then
@@ -38,17 +38,29 @@ jobs:
             done
           fi
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -g -Wall -Wno-unused-parameter -bundle \
-            -Iout/inc -framework CoreFoundation -framework CoreAudio \
+            -Iout/inc -framework CoreFoundation -framework CoreAudio -lobjc \
             guest/audio/idroid_audio.c -o out/idroid-helpers/iDroidAudio.driver/iDroidAudio
           rm -rf out/idroid-helpers/iDroidAudio.driver/iDroidAudio.dSYM
           codesign -f -s - out/idroid-helpers/iDroidAudio.driver/iDroidAudio
           cp guest/audio/Info.plist out/idroid-helpers/iDroidAudio.driver/Info.plist
 
+          xcrun -sdk macosx clang -arch arm64e -mmacosx-version-min=15.0 -O1 -g -Wall -Wno-unused-parameter -bundle \
+            -framework CoreFoundation -framework CoreAudio \
+            guest/audio/idroid_audio.c -o out/idroid-helpers/iDroidAudio-mac.driver/Contents/MacOS/iDroidAudio
+          rm -rf out/idroid-helpers/iDroidAudio-mac.driver/Contents/MacOS/iDroidAudio.dSYM
+          codesign -f -s - out/idroid-helpers/iDroidAudio-mac.driver/Contents/MacOS/iDroidAudio
+          cp guest/audio/Info-mac.plist out/idroid-helpers/iDroidAudio-mac.driver/Contents/Info.plist
+
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -Wall -fblocks \
             guest/dns/idroid-dns.c -o out/idroid-helpers/idroid-dns
           codesign -f -s - out/idroid-helpers/idroid-dns
 
-          ls -lh out/idroid-helpers out/idroid-helpers/iDroidAudio.driver
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -Wall -fobjc-arc \
+            -framework Foundation -framework AVFAudio \
+            tests/guest/tone.m -o out/idroid-helpers/tone
+          codesign -f -s - out/idroid-helpers/tone
+
+          ls -lh out/idroid-helpers out/idroid-helpers/iDroidAudio.driver out/idroid-helpers/iDroidAudio-mac.driver/Contents/MacOS
 
       - name: Upload idroid-helpers-bundle
         uses: actions/upload-artifact@v4

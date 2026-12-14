@@ -43,6 +43,10 @@ while [ $# -gt 0 ]; do
       IDROID_ROOT="${2:?missing value for --root}"
       shift 2
       ;;
+    --no-audio)
+      IDROID_NO_AUDIO=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -127,20 +131,33 @@ if [ ! -x "$IDROID_ROOT/usr/libexec/idroid-dns" ]; then
   done
 fi
 
-if [ ! -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ]; then
-  for cand in \
-    "$ROOT_DIR/idroid-helpers-bundle/iDroidAudio.driver" \
-    "$ROOT_DIR/iDroidAudio.driver" \
-    "$ROOT_DIR/work/idroid/iDroidAudio.driver"; do
-    if [ -f "$cand/iDroidAudio" ]; then
-      echo "Installing iDroidAudio.driver from $cand"
-      mkdir -p "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL"
-      rm -rf "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
-      cp -a "$cand" "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
-      chmod 0755 "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio"
-      break
-    fi
-  done
+if [ "${IDROID_NO_AUDIO:-0}" = "1" ]; then
+  if [ -d "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver" ]; then
+    rm -rf "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver.disabled"
+    mv "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver" \
+       "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver.disabled"
+  fi
+else
+  if [ -d "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver.disabled" ] && \
+     [ ! -d "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver" ]; then
+    mv "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver.disabled" \
+       "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+  fi
+  if [ ! -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ]; then
+    for cand in \
+      "$ROOT_DIR/idroid-helpers-bundle/iDroidAudio.driver" \
+      "$ROOT_DIR/iDroidAudio.driver" \
+      "$ROOT_DIR/work/idroid/iDroidAudio.driver"; do
+      if [ -f "$cand/iDroidAudio" ]; then
+        echo "Installing iDroidAudio.driver from $cand"
+        mkdir -p "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL"
+        rm -rf "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+        cp -a "$cand" "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+        chmod 0755 "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio"
+        break
+      fi
+    done
+  fi
 fi
 
 # Sync host DNS config into guest rootfs

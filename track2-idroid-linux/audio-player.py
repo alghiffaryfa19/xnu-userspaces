@@ -57,10 +57,22 @@ def main() -> int:
                 print(f"idroid-audio: {rate} Hz, {channels} ch, {bits} bit -> host speaker", flush=True)
                 announced = True
             proc = subprocess.Popen(player_cmd(rate, channels, bits), stdin=subprocess.PIPE)
+            pcm_bytes = 0
+            first_logged = False
+            pcm_logged = False
             while True:
                 data = s.recv(65536)
                 if not data:
                     break
+                pcm_bytes += len(data)
+                if not first_logged:
+                    peak = max((abs(v) for v in struct.unpack(f"<{len(data)//2}h", data[:len(data)-(len(data)%2)])), default=0)
+                    print(f"idroid-audio: first PCM chunk ({len(data)} bytes, peak={peak})", flush=True)
+                    first_logged = True
+                if not pcm_logged and any(b != 0 for b in data):
+                    peak = max((abs(v) for v in struct.unpack(f"<{len(data)//2}h", data[:len(data)-(len(data)%2)])), default=0)
+                    print(f"idroid-audio: playing non-zero PCM (peak={peak}, total={pcm_bytes} bytes)", flush=True)
+                    pcm_logged = True
                 proc.stdin.write(data)
                 proc.stdin.flush()
         except (OSError, ConnectionError, BrokenPipeError):
