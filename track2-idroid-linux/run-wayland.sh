@@ -260,23 +260,53 @@ trap cleanup EXIT INT TERM
 GPU_ARGS=()
 case "$GPU_BACKEND" in
   nativemetal)
-    if [ ! -f "$BUNDLE_NM/NativeAdrenoMetal" ]; then
+    if [ "$IS_MACOS" = "1" ]; then
+      if [ ! -f "$BUNDLE_NM/Contents/MacOS/NativeAdrenoMetal" ]; then
+        for cand in \
+          "$ROOT_DIR/NativeAdrenoMetal-mac.bundle" \
+          "$ROOT_DIR/nativemetal-mac-bundle/NativeAdrenoMetal-mac.bundle" \
+          "$ROOT_DIR/work/idroid-mac/NativeAdrenoMetal-mac.bundle"; do
+          if [ -f "$cand/Contents/MacOS/NativeAdrenoMetal" ]; then
+            echo "Installing macOS NativeAdrenoMetal.bundle from $cand -> $BUNDLE_NM"
+            rm -rf "$BUNDLE_NM"
+            mkdir -p "$(dirname "$BUNDLE_NM")"
+            cp -a "$cand" "$BUNDLE_NM"
+            chmod 0755 "$BUNDLE_NM/Contents/MacOS/NativeAdrenoMetal"
+            break
+          fi
+        done
+      fi
+      if [ ! -f "$BUNDLE_NM/Contents/MacOS/NativeAdrenoMetal" ]; then
+        echo "ERROR: macOS NativeAdrenoMetal.bundle not found at $BUNDLE_NM" >&2
+        exit 1
+      fi
+    elif [ ! -f "$BUNDLE_NM/NativeAdrenoMetal" ]; then
       echo "ERROR: NativeAdrenoMetal.bundle not found at $BUNDLE_NM" >&2
       exit 1
     fi
     : > "$IDROID_ROOT/System/Library/Extensions/NativeAdrenoMetal.publish"
     echo "GPU backend: NativeMetal (direct drm/msm on $DRM_NODE, zero Vulkan/Turnip)"
-    GPU_ARGS=(
-      --gpu-nativemetal "$DRM_NODE"
-      --gpu-not cameracaptured
-      --gpu-not SpringBoard
-      --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
-      --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
-      --guest-env RB_DISABLE_GPU=1
-    )
+    if [ "$IS_MACOS" = "1" ]; then
+      GPU_ARGS=(
+        --gpu-nativemetal "$DRM_NODE"
+        --gpu-not cameracaptured
+        --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
+        --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
+        --guest-env RB_DISABLE_GPU=1
+      )
+    else
+      GPU_ARGS=(
+        --gpu-nativemetal "$DRM_NODE"
+        --gpu-not cameracaptured
+        --gpu-not SpringBoard
+        --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
+        --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
+        --guest-env RB_DISABLE_GPU=1
+      )
+    fi
     ;;
   turnip)
-    if [ -x "$GPU_HOST" ] && [ -f "$BUNDLE_RGFX/reims-graphics" ]; then
+    if [ -x "$GPU_HOST" ] && { [ -f "$BUNDLE_RGFX/reims-graphics" ] || [ -f "$BUNDLE_RGFX/Contents/MacOS/reims-graphics" ]; }; then
       echo "GPU backend: Turnip (reims-vgpu / metal2vulkan on $GPU_SOCK)"
       : > "$GPU_LOG"
       LOCAL_ICD="$ROOT_DIR/work/runtime/lib/freedreno_icd.json"
@@ -288,8 +318,8 @@ case "$GPU_BACKEND" in
           export VK_ICD_FILENAMES="$VK_ICD_DEFAULT"
         fi
       fi
-      echo "Using Vulkan ICD: ${VK_ICD_FILENAMES:-default}"
-      HOME="$LOG_DIR" TMPDIR="$LOG_DIR" \
+      echo "Using Vulkan ICD: ${VK_ICD_FILENAMES:-default} (TU_DEBUG=${TU_DEBUG:-noubwc})"
+      HOME="$LOG_DIR" TMPDIR="$LOG_DIR" TU_DEBUG="${TU_DEBUG:-noubwc}" \
         "$GPU_HOST" -v ${IDROID_GPU_HOST_ARGS:-} "$GPU_SOCK" > "$GPU_LOG" 2>&1 &
       GPU_PID=$!
       i=0
@@ -318,6 +348,7 @@ case "$GPU_BACKEND" in
         --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
         --guest-env RB_DISABLE_GPU=1
         --guest-env CA_DISABLE_COMPUTE_BLUR=1
+        --guest-env CA_DISABLE_BACKDROP_COMPUTE=1
       )
     else
       echo "WARNING: reims-graphics.bundle or gpu-host missing; falling back to CPU/software mode."
@@ -354,7 +385,9 @@ rm -f "$IDROID_ROOT/../.ikernel-shm/panel.sock" 2>/dev/null || true
   --hz "$REFRESH_HZ" >> "$LOG_FILE" 2>&1 < /dev/null &
 DISP_PID=$!
 
-if [ -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ] && command -v python3 >/dev/null 2>&1; then
+if { [ -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ] || \
+     [ -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio" ]; } && \
+   command -v python3 >/dev/null 2>&1; then
   python3 "$ROOT_DIR/track2-idroid-linux/audio-player.py" "$((PANEL_PORT + 1))" >> "$LOG_FILE" 2>&1 < /dev/null &
   AUDIO_PID=$!
 fi

@@ -1,0 +1,398 @@
+name: Build NativeAdrenoMetal.bundle for macOS arm64e (Direct drm/msm)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "NativeMetal repository (zus12873/NativeMetal or UniXNU/NativeMetal)"
+        required: false
+        default: "zus12873/NativeMetal"
+        type: choice
+        options:
+          - zus12873/NativeMetal
+          - UniXNU/NativeMetal
+      nativemetal_ref:
+        description: "Git ref/branch (huanmeng/main for zus12873, main for UniXNU)"
+        required: false
+        default: "huanmeng/main"
+      macos_min_version:
+        description: "Minimum macOS deployment target"
+        required: false
+        default: "15.0"
+
+jobs:
+  build-bundle-macos:
+    name: Build & link NativeAdrenoMetal.bundle (arm64e-apple-darwin)
+    runs-on: macos-26
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout xnu-userspaces
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with rust-src for arm64e-apple-darwin
+        run: |
+          rustup component add rust-src
+          rustc --version
+          cargo --version
+
+      - name: Install Meson, Ninja, Bison, Flex + Python deps
+        run: |
+          brew install ninja bison flex
+          python3 -m venv "$PWD/mesa-venv"
+          "$PWD/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging
+          "$PWD/mesa-venv/bin/meson" --version
+
+      - name: Checkout NativeMetal (${{ inputs.repository || 'zus12873/NativeMetal' }} @ ${{ inputs.nativemetal_ref || 'huanmeng/main' }})
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repository || 'zus12873/NativeMetal' }}
+          ref: ${{ inputs.nativemetal_ref || 'huanmeng/main' }}
+          path: nativemetal
+
+      - name: Patch Rust backend-xnu-adreno with iDroid/OneiOS direct drm/msm transport (0x4149)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+
+          nm_root = pathlib.Path("nativemetal")
+          addon = pathlib.Path("track1-oneios-linux/nativemetal-ios/oneios_virtgpu_transport.rs").read_text(encoding="utf-8")
+          # Switch cfg gate from ios -> macos for our macOS arm64e bundle
+          addon = addon.replace('#[cfg(target_os = "ios")]', '#[cfg(target_os = "macos")]')
+
+          transport_rs = nm_root / "rust/backend-xnu-adreno/src/transport.rs"
+          src = transport_rs.read_text(encoding="utf-8")
+
+          # Replace the upstream UniXNU bare-metal #[cfg(target_os = "macos")] pub mod iokit { ... }
+          # with our 0x4149 DROIDVM_VIRTGPU transport that talks directly to ikernel's msm_gpu.cpp
+          start_marker = '#[cfg(target_os = "macos")]\npub mod iokit {'
+          idx = src.find(start_marker)
+          assert idx != -1, "Could not find macOS pub mod iokit in transport.rs"
+
+          # Find matching closing brace of pub mod iokit { ... }
+          depth = 0
+          end_idx = -1
+          i = src.find("{", idx)
+          while i < len(src):
+              ch = src[i]
+              if ch == "{":
+                  depth += 1
+              elif ch == "}":
+                  depth -= 1
+                  if depth == 0:
+                      end_idx = i + 1
+                      break
+              i += 1
+          assert end_idx != -1, "Unbalanced braces in pub mod iokit"
+
+          new_src = src[:idx] + addon.strip() + "\n" + src[end_idx:]
+          transport_rs.write_text(new_src, encoding="utf-8")
+          print(f"Replaced macOS pub mod iokit in {transport_rs} ({end_idx - idx} -> {len(addon)} bytes)")
+
+          # Trim resident memory limits for 7.3 GiB host tablet (Xiaomi Pad 6S Pro)
+          ffi_rs = nm_root / "rust/native-metal-v2-ffi/src/lib.rs"
+          ffi_src = ffi_rs.read_text(encoding="utf-8")
+          for old, new in [
+              (
+                  "const DESKTOP_MIN_RESIDENT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB",
+                  "const DESKTOP_MIN_RESIDENT_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB (7.3 GiB host)",
+              ),
+              (
+                  "const DESKTOP_MAX_RESIDENT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB",
+                  "const DESKTOP_MAX_RESIDENT_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB (7.3 GiB host)",
+              ),
+              (
+                  "const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 256 * 1024 * 1024;",
+                  "const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 32 * 1024 * 1024;",
+              ),
+          ]:
+              if old in ffi_src:
+                  ffi_src = ffi_src.replace(old, new)
+          ffi_rs.write_text(ffi_src, encoding="utf-8")
+          PY
+
+      - name: Build libnative_metal_v2_ffi.a for arm64e-apple-darwin
+        run: |
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          CC_MAC="$(xcrun --sdk macosx -f clang)"
+          CXX_MAC="$(xcrun --sdk macosx -f clang++)"
+          AR_MAC="$(xcrun --sdk macosx -f ar)"
+          MAC_MIN="${{ inputs.macos_min_version || '15.0' }}"
+          export SDKROOT="$SDK_PATH"
+          export MACOSX_DEPLOYMENT_TARGET="$MAC_MIN"
+          export CC_arm64e_apple_darwin="$CC_MAC"
+          export CXX_arm64e_apple_darwin="$CXX_MAC"
+          export AR_arm64e_apple_darwin="$AR_MAC"
+          export CFLAGS_arm64e_apple_darwin="-arch arm64e -isysroot $SDK_PATH -mmacosx-version-min=$MAC_MIN"
+          export CARGO_TARGET_ARM64E_APPLE_DARWIN_LINKER="$CC_MAC"
+          export RUSTC_BOOTSTRAP=1
+          cargo build \
+            --manifest-path nativemetal/Cargo.toml \
+            --release \
+            --target arm64e-apple-darwin \
+            -Z build-std=std,panic_unwind \
+            -p native-metal-v2-ffi
+          ls -lh nativemetal/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a
+
+      - name: Build C++ pm4-a740 and compiler-shim for arm64e-apple-darwin
+        run: |
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          CXX="$(xcrun --sdk macosx -f clang++)"
+          AR="$(xcrun --sdk macosx -f ar)"
+          MAC_MIN="${{ inputs.macos_min_version || '15.0' }}"
+          mkdir -p build-cpp/pm4 build-cpp/shim
+
+          for src in nativemetal/cpp/pm4-a740/src/*.cpp; do
+            obj="build-cpp/pm4/$(basename "${src%.cpp}.o")"
+            "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -mmacosx-version-min="$MAC_MIN" \
+              -Inativemetal/schema/include \
+              -Inativemetal/cpp/pm4-a740/include \
+              -Inativemetal/cpp/pm4-a740/third_party/mesa-registers/generated \
+              -c "$src" -o "$obj"
+          done
+          "$AR" rcs build-cpp/libpm4_a740.a build-cpp/pm4/*.o
+
+          for src in nativemetal/cpp/compiler-shim/src/*.cpp; do
+            obj="build-cpp/shim/$(basename "${src%.cpp}.o")"
+            "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -mmacosx-version-min="$MAC_MIN" \
+              -Inativemetal/schema/include \
+              -Inativemetal/cpp/compiler-shim/include \
+              -c "$src" -o "$obj"
+          done
+          "$AR" rcs build-cpp/libcompiler_shim.a build-cpp/shim/*.o
+
+      - name: Clone & build Mesa NIR + Freedreno IR3 static archives for arm64e-apple-darwin
+        run: |
+          mkdir -p mesa-src
+          cd mesa-src
+          git init -q
+          git remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git fetch --depth 1 origin 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          git checkout -q FETCH_HEAD
+          cd ..
+
+          python3 -c "
+          p = 'mesa-src/src/compiler/nir/meson.build'
+          s = open(p).read()
+          assert 'if with_nir_headers_only' in s
+          s = s.replace('if with_nir_headers_only', 'if false')
+          s = s.replace('if not with_nir_headers_only', 'if true')
+          open(p, 'w').write(s)
+          "
+
+          export PATH="$PWD/mesa-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          CC="$(xcrun --sdk macosx -f clang)"
+          CXX="$(xcrun --sdk macosx -f clang++)"
+          AR="$(xcrun --sdk macosx -f ar)"
+          STRIP="$(xcrun --sdk macosx -f strip)"
+          MAC_MIN="${{ inputs.macos_min_version || '15.0' }}"
+
+          cat > macos-arm64e.cross <<EOF
+          [binaries]
+          c = '$CC'
+          cpp = '$CXX'
+          objc = '$CC'
+          objcpp = '$CXX'
+          ar = '$AR'
+          strip = '$STRIP'
+          pkg-config = 'false'
+
+          [built-in options]
+          c_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-mmacosx-version-min=$MAC_MIN', '-DHAVE_FUNC_ATTRIBUTE_PACKED=1']
+          cpp_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-mmacosx-version-min=$MAC_MIN', '-DHAVE_FUNC_ATTRIBUTE_PACKED=1']
+          objc_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-mmacosx-version-min=$MAC_MIN']
+          objcpp_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-mmacosx-version-min=$MAC_MIN']
+          c_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-mmacosx-version-min=$MAC_MIN']
+          cpp_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-mmacosx-version-min=$MAC_MIN']
+          objc_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-mmacosx-version-min=$MAC_MIN']
+          objcpp_link_args = ['-arch', 'arm64e', '-isysroot', '$SDK_PATH', '-mmacosx-version-min=$MAC_MIN']
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'macos'
+          cpu_family = 'aarch64'
+          cpu = 'arm64e'
+          endian = 'little'
+          EOF
+
+          meson setup mesa-build mesa-src \
+            --cross-file macos-arm64e.cross \
+            --buildtype=release \
+            -Ddefault_library=static \
+            -Dplatforms= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dllvm=disabled \
+            -Dshader-cache=disabled \
+            -Dzstd=disabled \
+            -Dexpat=disabled \
+            -Dlibunwind=disabled \
+            -Dlmsensors=disabled \
+            -Dvalgrind=disabled \
+            -Dtools=freedreno
+
+          ninja -C mesa-build \
+            src/freedreno/ir3/libfreedreno_ir3.a \
+            src/freedreno/isa/libir3encode.a \
+            src/freedreno/isa/libir3decode.a \
+            src/freedreno/common/libfreedreno_common.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/isaspec/libisaspec.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/c11/impl/libmesa_util_c11.a \
+            src/util/libmesa_util_simd.a \
+            src/util/blake3/libblake3.a
+
+      - name: Build cpp/air-to-nir for arm64e-apple-darwin
+        run: |
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          CXX="$(xcrun --sdk macosx -f clang++)"
+          AR="$(xcrun --sdk macosx -f ar)"
+          MAC_MIN="${{ inputs.macos_min_version || '15.0' }}"
+          mkdir -p build-air
+          for f in mtlb_parser bitcode_reader air_metadata air_to_nir ir3_pipeline air_to_nir_cabi air_cache; do
+            "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -mmacosx-version-min="$MAC_MIN" \
+              -DNM_AIR_HAS_MESA=1 -DNDEBUG \
+              -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 \
+              -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1 \
+              -Inativemetal/cpp/air-to-nir/include \
+              -Inativemetal/cpp/air-to-nir/src \
+              -isystem mesa-src/include \
+              -isystem mesa-src/src \
+              -isystem mesa-src/src/compiler \
+              -isystem mesa-src/src/compiler/nir \
+              -isystem mesa-src/src/freedreno \
+              -isystem mesa-src/src/freedreno/common \
+              -isystem mesa-src/src/freedreno/ir3 \
+              -isystem mesa-build/src \
+              -isystem mesa-build/src/compiler \
+              -isystem mesa-build/src/compiler/nir \
+              -isystem mesa-build/src/freedreno \
+              -isystem mesa-build/src/freedreno/common \
+              -isystem mesa-build/src/freedreno/ir3 \
+              -c "nativemetal/cpp/air-to-nir/src/${f}.cpp" -o "build-air/${f}.o"
+          done
+          "$AR" rcs build-air/libair_to_nir.a build-air/*.o
+
+      - name: Compile ObjC++ NativeAdrenoMetalV2.mm and RustPacBoundary.c for arm64e-apple-darwin
+        run: |
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          CC="$(xcrun --sdk macosx -f clang)"
+          CXX="$(xcrun --sdk macosx -f clang++)"
+          MAC_MIN="${{ inputs.macos_min_version || '15.0' }}"
+          mkdir -p build-objc
+
+          "$CC" -O2 -arch arm64e -isysroot "$SDK_PATH" -mmacosx-version-min="$MAC_MIN" \
+            -c nativemetal/objc/NativeAdrenoMetalV2/RustPacBoundary.c -o build-objc/RustPacBoundary.o
+
+          "$CXX" -std=c++20 -ObjC++ -fobjc-arc -O2 -arch arm64e -isysroot "$SDK_PATH" -mmacosx-version-min="$MAC_MIN" \
+            -Itrack1-oneios-linux/nativemetal-ios/include \
+            -Inativemetal/objc/NativeAdrenoMetalV2 \
+            -Inativemetal/schema/include \
+            -Inativemetal/cpp/air-to-nir/include \
+            -c nativemetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o build-objc/NativeAdrenoMetalV2.o
+
+      - name: Link & codesign NativeAdrenoMetal-mac.bundle (arm64e-apple-darwin)
+        run: |
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          CXX="$(xcrun --sdk macosx -f clang++)"
+          MAC_MIN="${{ inputs.macos_min_version || '15.0' }}"
+          BUNDLE="out-bundle/NativeAdrenoMetal-mac.bundle"
+          mkdir -p "$BUNDLE/Contents/MacOS" build-tbd/IOGPU.framework
+
+          cat > build-tbd/IOGPU.framework/IOGPU.tbd <<'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ arm64-macos, arm64e-macos ]
+          install-name:    '/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU'
+          exports:
+            - targets:         [ arm64-macos, arm64e-macos ]
+              objc-classes:    [ IOGPUMetalDevice, IOGPUMetalBuffer, IOGPUMetalCommandBuffer,
+                                 IOGPUMetalCommandQueue, IOGPUMetalResource, IOGPUMetalTexture ]
+          ...
+          EOF
+
+          "$CXX" -bundle -arch arm64e -isysroot "$SDK_PATH" -mmacosx-version-min="$MAC_MIN" \
+            -Fbuild-tbd \
+            -Wl,-dead_strip \
+            build-objc/NativeAdrenoMetalV2.o \
+            build-objc/RustPacBoundary.o \
+            nativemetal/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a \
+            build-cpp/libpm4_a740.a \
+            build-cpp/libcompiler_shim.a \
+            build-air/libair_to_nir.a \
+            mesa-build/src/freedreno/ir3/libfreedreno_ir3.a \
+            mesa-build/src/freedreno/isa/libir3encode.a \
+            mesa-build/src/freedreno/isa/libir3decode.a \
+            mesa-build/src/freedreno/common/libfreedreno_common.a \
+            mesa-build/src/compiler/nir/libnir.a \
+            mesa-build/src/compiler/isaspec/libisaspec.a \
+            mesa-build/src/compiler/libcompiler.a \
+            mesa-build/src/util/libmesa_util.a \
+            mesa-build/src/c11/impl/libmesa_util_c11.a \
+            mesa-build/src/util/libmesa_util_simd.a \
+            mesa-build/src/util/blake3/libblake3.a \
+            -framework Foundation \
+            -framework Metal \
+            -framework IOSurface \
+            -framework CoreFoundation \
+            -framework IOKit \
+            -framework IOGPU \
+            -lobjc -lz -lc++ \
+            -o "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
+
+          cat > "$BUNDLE/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleIdentifier</key>
+          	<string>com.unixnu.nativeadrenometal</string>
+          	<key>CFBundleName</key>
+          	<string>NativeAdrenoMetal</string>
+          	<key>CFBundleExecutable</key>
+          	<string>NativeAdrenoMetal</string>
+          	<key>CFBundlePackageType</key>
+          	<string>BNDL</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundleVersion</key>
+          	<string>2</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>2.0</string>
+          	<key>CFBundleSupportedPlatforms</key>
+          	<array>
+          		<string>MacOSX</string>
+          	</array>
+          	<key>LSMinimumSystemVersion</key>
+          	<string>15.0</string>
+          	<key>NSPrincipalClass</key>
+          	<string>NativeAdrenoMetalDevice</string>
+          </dict>
+          </plist>
+          EOF
+
+          python3 track1-oneios-linux/nativemetal-ios/patch-pac-macho.py "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
+          codesign -f -s - --pagesize 4096 --identifier com.unixnu.nativeadrenometal "$BUNDLE"
+
+          echo "=== Mach-O verification ==="
+          file "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
+          ls -lh "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
+          otool -L "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
+          otool -l "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" | grep -A 4 LC_BUILD_VERSION || true
+          nm -gU "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" | grep "OBJC_CLASS_\$_NativeAdrenoMetalDevice" || true
+
+      - name: Upload NativeAdrenoMetal-mac.bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nativemetal-mac-bundle
+          path: out-bundle/NativeAdrenoMetal-mac.bundle
+          retention-days: 14

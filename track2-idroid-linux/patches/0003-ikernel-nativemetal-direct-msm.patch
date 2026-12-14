@@ -72,7 +72,7 @@ index a5986f5..a13cb60 100644
    if (!g_present) return kIOReturnUnsupported;
  
 diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
-index b52cffc..5bf1641 100644
+index b52cffc..812fb94 100644
 --- a/kernel/hostlink.cpp
 +++ b/kernel/hostlink.cpp
 @@ -23,6 +23,7 @@
@@ -241,7 +241,7 @@ index b52cffc..5bf1641 100644
 +        msm_gpu::flush_surface(sid);
 +        char spath[path::kMax];
 +        int plen = snprintf(spath, sizeof spath, "%s/ios-%u", path::shm_dir(), sid);
-+        if (plen > 0 && static_cast<size_t>(plen) < sizeof spath) {
++        if (plen > 0 && static_cast<size_t>(plen) < sizeof spath && access(spath, R_OK) == 0) {
 +          uint32_t shdr[8] = {kShmFrameMagic, pw, ph, seen, sid, bpr, poff, static_cast<uint32_t>(plen)};
 +          if (!write_all(fd, shdr, sizeof shdr) || !write_all(fd, spath, static_cast<size_t>(plen))) break;
 +          continue;
