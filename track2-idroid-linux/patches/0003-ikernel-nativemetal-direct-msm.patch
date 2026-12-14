@@ -324,6 +324,23 @@ index 861a036..c39fdc3 100644
  void set_scanout(bool (*lock)(Picture*), void (*unlock)());
  // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
  // that takes those too reads it.
+diff --git a/kernel/identity.cpp b/kernel/identity.cpp
+index 3482d6f..cd74b51 100644
+--- a/kernel/identity.cpp
++++ b/kernel/identity.cpp
+@@ -62,10 +62,11 @@ const Identity& get() {
+     Identity phone;
+     g_id.panel_width = phone.panel_width, g_id.panel_height = phone.panel_height, g_id.panel_ppi = phone.panel_ppi;
+   }
++  if (strncmp(g_id.machine, "iPad", 4) == 0) g_scale = 2;
+   return g_id;
+ }
+ 
+-unsigned display_scale() { return g_scale; }
++unsigned display_scale() { get(); return g_scale; }
+ 
+ bool configure_display(const char* spec) {
+   if (!phone()) return false;
 diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
 index 7cd8622..17174d1 100644
 --- a/kernel/iokit.cpp
