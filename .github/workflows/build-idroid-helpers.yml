@@ -52,8 +52,14 @@ jobs:
           cp guest/audio/Info-mac.plist out/idroid-helpers/iDroidAudio-mac.driver/Contents/Info.plist
 
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -Wall -fblocks \
+            -framework CoreFoundation -framework SystemConfiguration \
             guest/dns/idroid-dns.c -o out/idroid-helpers/idroid-dns
-          codesign -f -s - out/idroid-helpers/idroid-dns
+          codesign -f -s - --entitlements guest/dns/idroid-dns.entitlements out/idroid-helpers/idroid-dns
+
+          xcrun -sdk macosx clang -arch arm64e -mmacosx-version-min=15.0 -O1 -Wall -fblocks \
+            -framework CoreFoundation -framework SystemConfiguration \
+            guest/dns/idroid-dns.c -o out/idroid-helpers/idroid-dns-mac
+          codesign -f -s - --entitlements guest/dns/idroid-dns.entitlements out/idroid-helpers/idroid-dns-mac
 
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -O1 -Wall -fobjc-arc \
             -framework Foundation -framework AVFAudio \
