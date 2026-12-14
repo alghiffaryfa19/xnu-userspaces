@@ -112,12 +112,28 @@ if [ "$GPU_BACKEND" = "turnip" ] && [ ! -f "$BUNDLE_RGFX/reims-graphics" ]; then
   done
 fi
 
+# Detect whether target rootfs is macOS vs iOS/iPadOS
+IS_MACOS=0
+if [ "${IDROID_POINTER_MODE:-}" = "mac" ] || \
+   grep -q "macOS" "$IDROID_ROOT/System/Library/CoreServices/SystemVersion.plist" 2>/dev/null; then
+  IS_MACOS=1
+fi
+
 # Auto-install idroid-dns and iDroidAudio.driver if present
 if [ ! -x "$IDROID_ROOT/usr/libexec/idroid-dns" ]; then
-  for cand in \
-    "$ROOT_DIR/idroid-helpers-bundle/idroid-dns" \
-    "$ROOT_DIR/idroid-dns" \
-    "$ROOT_DIR/work/idroid/idroid-dns"; do
+  if [ "$IS_MACOS" = "1" ]; then
+    DNS_CANDS=(
+      "$ROOT_DIR/idroid-helpers-bundle/idroid-dns-mac"
+      "$ROOT_DIR/idroid-dns-mac"
+    )
+  else
+    DNS_CANDS=(
+      "$ROOT_DIR/idroid-helpers-bundle/idroid-dns"
+      "$ROOT_DIR/idroid-dns"
+      "$ROOT_DIR/work/idroid/idroid-dns"
+    )
+  fi
+  for cand in "${DNS_CANDS[@]}"; do
     if [ -f "$cand" ]; then
       echo "Installing idroid-dns from $cand"
       mkdir -p "$IDROID_ROOT/usr/libexec"
@@ -143,7 +159,22 @@ else
     mv "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver.disabled" \
        "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
   fi
-  if [ ! -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ]; then
+  if [ "$IS_MACOS" = "1" ]; then
+    if [ ! -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio" ]; then
+      for cand in \
+        "$ROOT_DIR/idroid-helpers-bundle/iDroidAudio-mac.driver" \
+        "$ROOT_DIR/iDroidAudio-mac.driver"; do
+        if [ -f "$cand/Contents/MacOS/iDroidAudio" ]; then
+          echo "Installing macOS iDroidAudio.driver from $cand"
+          mkdir -p "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL"
+          rm -rf "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+          cp -a "$cand" "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+          chmod 0755 "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio"
+          break
+        fi
+      done
+    fi
+  elif [ ! -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ]; then
     for cand in \
       "$ROOT_DIR/idroid-helpers-bundle/iDroidAudio.driver" \
       "$ROOT_DIR/iDroidAudio.driver" \

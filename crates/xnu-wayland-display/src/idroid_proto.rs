@@ -23,6 +23,8 @@ use std::time::Duration;
 const MAGIC_IDFB: u32 = 0x4246_4449; // 'IDFB'
 const MAGIC_IDPW: u32 = 0x5750_4449; // 'IDPW'
 const MAGIC_IDTC: u32 = 0x4354_4449; // 'IDTC'
+const MAGIC_IDPT: u32 = 0x5450_4449; // 'IDPT' (pointer: buttons, flags, f32 x, f32 y)
+const MAGIC_IDCR: u32 = 0x5243_4449; // 'IDCR' (scroll wheel: f32 dy, f32 dx, 0, 0)
 const MAGIC_IDTM: u32 = 0x4d54_4449; // 'IDTM'
 const MAGIC_IDKY: u32 = 0x594b_4449; // 'IDKY'
 const MAGIC_IDZC: u32 = 0x435a_4449; // 'IDZC'
@@ -165,6 +167,29 @@ fn send_key_packet(stream: &mut PanelStream, page: u32, usage: u32, down: bool) 
     k[8..12].copy_from_slice(&usage.to_le_bytes());
     k[12..16].copy_from_slice(&(down as u32).to_le_bytes());
     stream.write_all(&k)
+}
+
+fn send_pointer_packet(stream: &mut PanelStream, buttons: u32, x: f32, y: f32) -> std::io::Result<()> {
+    let mut tm = [0u8; 20];
+    tm[0..4].copy_from_slice(&MAGIC_IDTM.to_le_bytes());
+    tm[4..12].copy_from_slice(&monotonic_ns().to_le_bytes());
+    stream.write_all(&tm)?;
+
+    let mut pt = [0u8; 20];
+    pt[0..4].copy_from_slice(&MAGIC_IDPT.to_le_bytes());
+    pt[4..8].copy_from_slice(&buttons.to_le_bytes());
+    pt[8..12].copy_from_slice(&1u32.to_le_bytes()); // bit 0: absolute 0..1 across panel
+    pt[12..16].copy_from_slice(&x.clamp(0.0, 1.0).to_le_bytes());
+    pt[16..20].copy_from_slice(&y.clamp(0.0, 1.0).to_le_bytes());
+    stream.write_all(&pt)
+}
+
+fn send_wheel_packet(stream: &mut PanelStream, dy: f32, dx: f32) -> std::io::Result<()> {
+    let mut w = [0u8; 20];
+    w[0..4].copy_from_slice(&MAGIC_IDCR.to_le_bytes());
+    w[4..8].copy_from_slice(&dy.to_le_bytes());
+    w[8..12].copy_from_slice(&dx.to_le_bytes());
+    stream.write_all(&w)
 }
 
 /// Linux evdev keycode -> (HID usage page, usage).
@@ -389,6 +414,8 @@ pub fn connect_idroid(
     });
 
     let mut pointer_down = false;
+    let mut pointer_buttons: u32 = 0;
+    let mac_pointer = std::env::var("IDROID_POINTER_MODE").map(|v| v == "mac").unwrap_or(false);
     let pw = panel_w.max(1) as f32;
     let ph = panel_h.max(1) as f32;
     let input_sink: InputSink = Arc::new(Mutex::new(Box::new(move |ev: InputEvent| {
@@ -405,11 +432,23 @@ pub fn connect_idroid(
         // so the Home bar swipe-up gesture reliably sets kFromEdgeTip on a scaled desktop window.
         let snap_down_y = |y: f32| if y >= 0.95 { 0.995 } else if y <= 0.03 { 0.005 } else { y };
         let res = match ev.kind {
-            InputKind::TouchDown => send_touch_packet(s, ev.id % 5, 0, nx, snap_down_y(ny)),
+            InputKind::TouchDown => send_touch_packet(s, ev.id % 5, 0, nx, if mac_pointer { ny } else { snap_down_y(ny) }),
             InputKind::TouchMotion => send_touch_packet(s, ev.id % 5, 1, nx, ny),
             InputKind::TouchUp => send_touch_packet(s, ev.id % 5, 2, nx, ny),
             InputKind::PointerButton => {
-                if ev.value != 0 {
+                if mac_pointer {
+                    let bit = match ev.id {
+                        273 => 2u32, // BTN_RIGHT
+                        274 => 4u32, // BTN_MIDDLE
+                        _ => 1u32,   // BTN_LEFT
+                    };
+                    if ev.value != 0 {
+                        pointer_buttons |= bit;
+                    } else {
+                        pointer_buttons &= !bit;
+                    }
+                    send_pointer_packet(s, pointer_buttons, nx, ny)
+                } else if ev.value != 0 {
                     pointer_down = true;
                     send_touch_packet(s, 0, 0, nx, snap_down_y(ny))
                 } else if pointer_down {
@@ -420,14 +459,20 @@ pub fn connect_idroid(
                 }
             }
             InputKind::PointerMove => {
-                if pointer_down {
+                if mac_pointer {
+                    send_pointer_packet(s, pointer_buttons, nx, ny)
+                } else if pointer_down {
                     send_touch_packet(s, 0, 1, nx, ny)
                 } else {
                     Ok(())
                 }
             }
             InputKind::PointerScroll => {
-                if !pointer_down && ev.y != 0 {
+                if mac_pointer {
+                    let dy = -(ev.y as f32) / 10.0;
+                    let dx = -(ev.x as f32) / 10.0;
+                    send_wheel_packet(s, dy, dx)
+                } else if !pointer_down && ev.y != 0 {
                     // Convert desktop scroll wheel/trackpad into a quick vertical touch swipe
                     let dir = if ev.y > 0 { -1.0f32 } else { 1.0f32 };
                     let start_y = 0.55f32;

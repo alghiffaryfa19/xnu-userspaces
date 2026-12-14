@@ -325,14 +325,14 @@ index 861a036..c39fdc3 100644
  // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
  // that takes those too reads it.
 diff --git a/kernel/identity.cpp b/kernel/identity.cpp
-index 3482d6f..cd74b51 100644
+index 3482d6f..2b81120 100644
 --- a/kernel/identity.cpp
 +++ b/kernel/identity.cpp
 @@ -62,10 +62,11 @@ const Identity& get() {
      Identity phone;
      g_id.panel_width = phone.panel_width, g_id.panel_height = phone.panel_height, g_id.panel_ppi = phone.panel_ppi;
    }
-+  if (strncmp(g_id.machine, "iPad", 4) == 0) g_scale = 2;
++  if (strncmp(g_id.machine, "iPad", 4) == 0 || strncmp(g_id.machine, "Mac", 3) == 0) g_scale = 2;
    return g_id;
  }
  
@@ -1353,15 +1353,66 @@ index 0000000..d3ea201
 +
 +}  // namespace idroid::msm_gpu
 diff --git a/tools/fwprep/identity.go b/tools/fwprep/identity.go
-index 8ddc174..d507c14 100644
+index 8ddc174..ed64b46 100644
 --- a/tools/fwprep/identity.go
 +++ b/tools/fwprep/identity.go
-@@ -24,6 +24,8 @@ var panels = map[string][3]int{
+@@ -24,6 +24,9 @@ var panels = map[string][3]int{
  	"Watch7,2": {396, 484, 326}, "Watch7,4": {396, 484, 326}, // Series 9, 45 mm
  	"Watch7,5":       {410, 502, 338},   // Ultra 2
  	"MacBookAir10,1": {2560, 1600, 227}, // MacBook Air 13" M1
++	"Mac17,9":        {3024, 1964, 254}, // MacBook Pro 14" PROLED XDR (J714sAP)
 +	// iPad Air (5th generation)
 +	"iPad13,16": {1640, 2360, 264}, "iPad13,17": {1640, 2360, 264},
  	// iPad mini (6th generation)
  	"iPad14,1": {1488, 2266, 326}, "iPad14,2": {1488, 2266, 326},
  }
+diff --git a/tools/fwprep/install.go b/tools/fwprep/install.go
+index 7946ff0..2e0adab 100644
+--- a/tools/fwprep/install.go
++++ b/tools/fwprep/install.go
+@@ -55,6 +55,8 @@ var firmwares = map[string]firmwareSet{
+ 	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613},
+ 	// MacBook Air (M1): macOS 27.2.1 (26B131).
+ 	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "141-12233-179.dmg", 54525952, "DeviceTree.j313ap.im4p", 43208},
++	// MacBook Pro 14" PROLED XDR (J714sAP): macOS 27.2.1 (26B131).
++	"Mac17,9": {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "141-12233-179.dmg", 54525952, "DeviceTree.j714sap.im4p", 101036},
+ 	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
+ 	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "", 0, "DeviceTree.j310ap.im4p", 40079},
+ }
+@@ -226,7 +228,8 @@ func install(args []string) error {
+ 		}
+ 		cryptexRoot := filepath.Join(*root, "private/preboot/Cryptexes/OS")
+ 		cryptexCache := iosCacheDir
+-		if *device == macDevice {
++		isMac := strings.HasPrefix(*device, "Mac")
++		if isMac {
+ 			cryptexRoot = filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/OS")
+ 			cryptexCache = macCacheDir
+ 		}
+@@ -236,7 +239,7 @@ func install(args []string) error {
+ 			return fmt.Errorf("OS cryptex: %w", err)
+ 		}
+ 		cacheDir = filepath.Join(cryptexRoot, cryptexCache)
+-		if *device == macDevice {
++		if isMac {
+ 			linkDir := filepath.Join(*root, "System/Cryptexes")
+ 			if err := os.MkdirAll(linkDir, 0o755); err != nil {
+ 				return err
+@@ -259,7 +262,7 @@ func install(args []string) error {
+ 			if err != nil {
+ 				return fmt.Errorf("App cryptex: %w", err)
+ 			}
+-			if *device == macDevice {
++			if isMac {
+ 				linkDir := filepath.Join(*root, "System/Cryptexes")
+ 				if err := os.MkdirAll(linkDir, 0o755); err != nil {
+ 					return err
+@@ -289,7 +292,7 @@ func install(args []string) error {
+ 	}
+ 
+ 	step("data")
+-	if *device == macDevice {
++	if strings.HasPrefix(*device, "Mac") {
+ 		if err := prepareMacOSData(*root); err != nil {
+ 			return fmt.Errorf("macOS data volume: %w", err)
+ 		}
