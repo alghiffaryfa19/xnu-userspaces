@@ -97,26 +97,43 @@ if [ "$GPU_BACKEND" = "nativemetal" ] && [ ! -f "$BUNDLE_NM/NativeAdrenoMetal" ]
 fi
 
 # Auto-install reims-graphics.bundle if requested
-if [ "$GPU_BACKEND" = "turnip" ] && [ ! -f "$BUNDLE_RGFX/reims-graphics" ]; then
-  for cand in \
-    "$ROOT_DIR/reims-graphics.bundle" \
-    "$ROOT_DIR/work/idroid/reims-graphics.bundle" \
-    "$ROOT_DIR/reims-graphics-bundle/reims-graphics.bundle"; do
-    if [ -f "$cand/reims-graphics" ]; then
-      echo "Installing reims-graphics.bundle from $cand -> $BUNDLE_RGFX"
-      rm -rf "$BUNDLE_RGFX"
-      mkdir -p "$(dirname "$BUNDLE_RGFX")"
-      cp -a "$cand" "$BUNDLE_RGFX"
-      break
-    fi
-  done
-fi
-
 # Detect whether target rootfs is macOS vs iOS/iPadOS
 IS_MACOS=0
 if [ "${IDROID_POINTER_MODE:-}" = "mac" ] || \
    grep -q "macOS" "$IDROID_ROOT/System/Library/CoreServices/SystemVersion.plist" 2>/dev/null; then
   IS_MACOS=1
+fi
+
+if [ "$GPU_BACKEND" = "turnip" ]; then
+  if [ "$IS_MACOS" = "1" ]; then
+    if [ ! -f "$BUNDLE_RGFX/Contents/MacOS/reims-graphics" ]; then
+      for cand in \
+        "$ROOT_DIR/reims-graphics-mac.bundle" \
+        "$ROOT_DIR/reims-graphics-bundle/reims-graphics-mac.bundle" \
+        "$ROOT_DIR/work/idroid-mac/reims-graphics-mac.bundle"; do
+        if [ -f "$cand/Contents/MacOS/reims-graphics" ]; then
+          echo "Installing macOS reims-graphics.bundle from $cand -> $BUNDLE_RGFX"
+          rm -rf "$BUNDLE_RGFX"
+          mkdir -p "$(dirname "$BUNDLE_RGFX")"
+          cp -a "$cand" "$BUNDLE_RGFX"
+          break
+        fi
+      done
+    fi
+  elif [ ! -f "$BUNDLE_RGFX/reims-graphics" ]; then
+    for cand in \
+      "$ROOT_DIR/reims-graphics.bundle" \
+      "$ROOT_DIR/work/idroid/reims-graphics.bundle" \
+      "$ROOT_DIR/reims-graphics-bundle/reims-graphics.bundle"; do
+      if [ -f "$cand/reims-graphics" ]; then
+        echo "Installing reims-graphics.bundle from $cand -> $BUNDLE_RGFX"
+        rm -rf "$BUNDLE_RGFX"
+        mkdir -p "$(dirname "$BUNDLE_RGFX")"
+        cp -a "$cand" "$BUNDLE_RGFX"
+        break
+      fi
+    done
+  fi
 fi
 
 # Auto-install idroid-dns and iDroidAudio.driver if present
