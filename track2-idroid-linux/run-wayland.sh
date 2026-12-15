@@ -248,6 +248,9 @@ cleanup() {
   if [ -n "${AUDIO_PID:-}" ]; then
     kill -KILL "$AUDIO_PID" 2>/dev/null || true
   fi
+  if [ -n "${BRIDGE_PID:-}" ]; then
+    kill -KILL "$BRIDGE_PID" 2>/dev/null || true
+  fi
   if [ -n "${GPU_PID:-}" ]; then
     kill -KILL "$GPU_PID" 2>/dev/null || true
   fi
@@ -365,10 +368,21 @@ case "$GPU_BACKEND" in
     ;;
 esac
 
+BATT_SOCK="$LOG_DIR/battery.sock"
+WIFI_SOCK="$LOG_DIR/wifi.sock"
+rm -f "$BATT_SOCK" "$WIFI_SOCK"
+BRIDGE_ARGS=()
+if [ -f "$ROOT_DIR/track2-idroid-linux/host-bridge.py" ] && command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT_DIR/track2-idroid-linux/host-bridge.py" "$BATT_SOCK" "$WIFI_SOCK" >> "$LOG_FILE" 2>&1 < /dev/null &
+  BRIDGE_PID=$!
+  BRIDGE_ARGS=(--battery-socket "$BATT_SOCK" --wifi-socket "$WIFI_SOCK")
+fi
+
 setsid "$IKERNEL" \
   --root "$IDROID_ROOT" \
   --panel-port "$PANEL_PORT" \
   --refresh "$REFRESH_HZ" \
+  "${BRIDGE_ARGS[@]}" \
   "${GPU_ARGS[@]}" \
   ${IDROID_EXTRA_ARGS:-} \
   /sbin/launchd >> "$LOG_FILE" 2>&1 < /dev/null &

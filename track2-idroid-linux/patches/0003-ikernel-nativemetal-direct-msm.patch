@@ -72,7 +72,7 @@ index a5986f5..a13cb60 100644
    if (!g_present) return kIOReturnUnsupported;
  
 diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
-index b52cffc..812fb94 100644
+index b52cffc..9bb5b61 100644
 --- a/kernel/hostlink.cpp
 +++ b/kernel/hostlink.cpp
 @@ -23,6 +23,7 @@
@@ -308,6 +308,83 @@ index b52cffc..812fb94 100644
        close(fd);
        continue;
      }
+@@ -480,7 +623,9 @@ void* battery_main(void*) {
+ 
+ // ---- Wi-Fi ----
+ 
+-constexpr uint32_t kWifiMagic = 0x46574449;  // 'IDWF'
++constexpr uint32_t kWifiMagic = 0x46574449;      // 'IDWF'
++constexpr uint32_t kWifiScanMagic = 0x53574449;  // 'IDWS'
++constexpr uint32_t kWifiCmdMagic = 0x43574449;   // 'IDWC'
+ std::mutex g_wifi_fds_lock;
+ int g_wifi_listener = -1;
+ int g_wifi_client = -1;
+@@ -492,22 +637,52 @@ bool valid_wifi_report(const wifi::Report& r) {
+          r.security <= wifi::kSecEap;
+ }
+ 
+-void read_wifi_client(int fd) {
+-  uint8_t record[4 + sizeof(wifi::Report)];
++bool read_exact_fd(int fd, void* dst, size_t n) {
++  uint8_t* p = static_cast<uint8_t*>(dst);
+   size_t have = 0;
+-  while (true) {
+-    ssize_t r = recv(fd, record + have, sizeof record - have, 0);
++  while (have < n) {
++    ssize_t r = recv(fd, p + have, n - have, 0);
+     if (r < 0 && errno == EINTR) continue;
+-    if (r <= 0) break;
++    if (r <= 0) return false;
+     have += static_cast<size_t>(r);
+-    if (have < sizeof record) continue;
+-    have = 0;
+-    uint32_t magic;
+-    memcpy(&magic, record, 4);
+-    if (magic != kWifiMagic) break;
+-    wifi::Report reading;
+-    memcpy(&reading, record + 4, sizeof reading);
+-    if (valid_wifi_report(reading)) wifi::report(reading);
++  }
++  return true;
++}
++
++void read_wifi_client(int fd) {
++  uint32_t cmd_seq = wifi::current_cmd_seq();
++  while (true) {
++    wifi::HostCmd cmd{};
++    while (wifi::poll_host_cmd(&cmd_seq, &cmd)) {
++      uint8_t pkt[4 + sizeof(wifi::HostCmd)];
++      memcpy(pkt, &kWifiCmdMagic, 4);
++      memcpy(pkt + 4, &cmd, sizeof cmd);
++      if (!write_all(fd, pkt, sizeof pkt)) return;
++    }
++    pollfd pfd{fd, POLLIN, 0};
++    int pr = poll(&pfd, 1, 50);
++    if (pr < 0) {
++      if (errno == EINTR) continue;
++      break;
++    }
++    if (pr == 0) continue;
++    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
++    uint32_t magic = 0;
++    if (!read_exact_fd(fd, &magic, 4)) break;
++    if (magic == kWifiMagic) {
++      wifi::Report reading{};
++      if (!read_exact_fd(fd, &reading, sizeof reading)) break;
++      if (valid_wifi_report(reading)) wifi::report(reading);
++    } else if (magic == kWifiScanMagic) {
++      uint32_t count = 0;
++      if (!read_exact_fd(fd, &count, 4)) break;
++      if (count > wifi::kMaxScanNetworks) break;
++      wifi::ScanEntry entries[wifi::kMaxScanNetworks]{};
++      if (count > 0 && !read_exact_fd(fd, entries, count * sizeof(wifi::ScanEntry))) break;
++      wifi::report_scan_list(entries, count);
++    } else {
++      break;
++    }
+   }
+ }
+ 
 diff --git a/kernel/hostlink.h b/kernel/hostlink.h
 index 861a036..c39fdc3 100644
 --- a/kernel/hostlink.h
@@ -1352,6 +1429,324 @@ index 0000000..d3ea201
 +void flush_surface(uint32_t surface_id);
 +
 +}  // namespace idroid::msm_gpu
+diff --git a/kernel/wifi.cpp b/kernel/wifi.cpp
+index 714fb29..a2b3b90 100644
+--- a/kernel/wifi.cpp
++++ b/kernel/wifi.cpp
+@@ -138,6 +138,7 @@ static_assert(sizeof(A80211Channel) == 12);
+ constexpr size_t kMaxEventData = 600;
+ constexpr size_t kEventRingSize = 32;
+ constexpr size_t kMaxScanChannels = 64;
++constexpr size_t kCmdRingSize = 8;
+ 
+ struct SharedEvent {
+   uint32_t seq;
+@@ -148,10 +149,16 @@ struct SharedEvent {
+   uint8_t data[kMaxEventData];
+ };
+ 
++struct SharedCmd {
++  uint32_t seq;
++  HostCmd cmd;
++};
++
+ struct Shared {
+   shm::Lock lock;
+   std::atomic<uint32_t> generation{0};
+   std::atomic<uint32_t> event_seq{0};
++  std::atomic<uint32_t> cmd_seq{0};
+   bool enabled = false;
+   bool has_report = false;
+   Report report{};
+@@ -160,11 +167,22 @@ struct Shared {
+   uint32_t scan_index = 0;
+   uint32_t scan_channel_count = 0;
+   uint32_t scan_channels[kMaxScanChannels]{};
++  uint32_t scan_list_count = 0;
++  ScanEntry scan_list[kMaxScanNetworks]{};
+   SharedEvent events[kEventRingSize]{};
++  SharedCmd cmds[kCmdRingSize]{};
+ };
+ 
+ Shared* g_shared = nullptr;
+ 
++void push_host_cmd_locked(const HostCmd& cmd) {
++  const uint32_t seq = g_shared->cmd_seq.load(std::memory_order_relaxed) + 1;
++  SharedCmd& slot = g_shared->cmds[(seq - 1) % kCmdRingSize];
++  slot.seq = seq;
++  slot.cmd = cmd;
++  g_shared->cmd_seq.store(seq, std::memory_order_release);
++}
++
+ // Per-process PF_SYSTEM SYSPROTO_EVENT sockets.
+ struct KevSocket {
+   int guest_fd;
+@@ -604,17 +622,38 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
+       if (!give_guest(req, &ans, sizeof ans)) return Sys::fail(d::EFAULT_);
+       return Sys::ok();
+     }
+-    case 11: {  // SCAN_RESULT: yield current network once if it matches requested channels, then EIO
+-      uint32_t idx = 0;
+-      bool matches = true;
+-      uint32_t cur_ch = freq_to_channel(r.frequency);
++    case 11: {  // SCAN_RESULT: yield nearby APs matching requested channels, then EIO
++      Report entry{};
++      bool found = false;
+       if (g_shared) {
+         shm::Hold hold(g_shared->lock);
+-        matches = channel_matches_scan_locked(cur_ch);
+-        idx = g_shared->scan_index++;
++        if (g_shared->scan_list_count > 0) {
++          while (g_shared->scan_index < g_shared->scan_list_count) {
++            const ScanEntry& se = g_shared->scan_list[g_shared->scan_index++];
++            if (!channel_matches_scan_locked(freq_to_channel(se.frequency))) continue;
++            entry.powered = 1;
++            entry.associated = 0;
++            entry.rssi = se.rssi;
++            entry.frequency = se.frequency;
++            entry.ssid_len = std::min<uint32_t>(se.ssid_len, 32);
++            memcpy(entry.ssid, se.ssid, entry.ssid_len);
++            memcpy(entry.bssid, se.bssid, 6);
++            entry.security = se.security;
++            found = true;
++            break;
++          }
++        } else {
++          uint32_t cur_ch = freq_to_channel(r.frequency);
++          bool matches = channel_matches_scan_locked(cur_ch);
++          uint32_t idx = g_shared->scan_index++;
++          if (assoc && matches && idx == 0) {
++            entry = r;
++            found = true;
++          }
++        }
+       }
+-      if (!assoc || !matches || idx > 0) return Sys::fail(d::EIO_);
+-      return fill_scan_result(req, r);
++      if (!found) return Sys::fail(d::EIO_);
++      return fill_scan_result(req, entry);
+     }
+     case 103: {  // CURRENT_NETWORK
+       if (!assoc) return Sys::fail(d::ENXIO_);
+@@ -660,6 +699,9 @@ Sys handle_set_a80211(const A80211Req& req) {
+           g_shared->scan_index = 0;
+           g_shared->scan_channel_count = ch_count;
+           if (ch_count) memcpy(g_shared->scan_channels, ch_list, ch_count * sizeof(uint32_t));
++          HostCmd cmd{};
++          cmd.kind = kCmdScan;
++          push_host_cmd_locked(cmd);
+           push_80211_event_locked(kEvtScanDone);
+         }
+         shm::futex_wake_all(&g_shared->event_seq);
+@@ -667,16 +709,92 @@ Sys handle_set_a80211(const A80211Req& req) {
+       return Sys::ok();
+     }
+     case 19: {  // POWER
++      uint32_t want_on = req.req_val ? 1u : 0u;
++      if (req.req_data && req.req_len >= 12 && vm::range_in_guest(req.req_data, req.req_len)) {
++        // apple80211_power_data: version(4), num_radios(4), power_state[4](4 each)
++        uint32_t ps0 = 0;
++        memcpy(&ps0, gp<uint8_t>(req.req_data) + 8, 4);
++        want_on = ps0 ? 1u : 0u;
++      }
++      logf("ikernel: wifi: guest SIOCSA80211 POWER -> %u", want_on);
+       if (g_shared) {
+         {
+           shm::Hold hold(g_shared->lock);
++          g_shared->report.powered = want_on;
++          if (!want_on) g_shared->report.associated = 0;
++          HostCmd cmd{};
++          cmd.kind = kCmdPower;
++          cmd.arg = want_on;
++          push_host_cmd_locked(cmd);
+           push_80211_event_locked(kEvtPowerChanged);
++          if (!want_on) {
++            LinkChangedData lc{};
++            lc.down = 1;
++            push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
++            push_dl_event_locked(kKevDlLinkOff);
++          }
+         }
+         shm::futex_wake_all(&g_shared->event_seq);
+       }
+       return Sys::ok();
+     }
+-    case 20: {  // ASSOCIATE: report current host state
++    case 20: {  // ASSOCIATE: parse SSID/PSK and ask host NetworkManager to connect
++      HostCmd cmd{};
++      cmd.kind = kCmdAssociate;
++      if (req.req_data && req.req_len >= 0x44 && vm::range_in_guest(req.req_data, req.req_len)) {
++        // apple80211_assoc_data:
++        //   +0x00 version(4), +0x04 ad_mode(2), +0x06 ad_auth_lower(2), +0x08 ad_auth_upper(2),
++        //   +0x0a ad_key.version(4)... wait: on 64-bit Darwin:
++        //   +0x00 version(4), +0x04 mode(2), +0x06 auth_lower(2), +0x08 auth_upper(2), +0x0a pad(2)
++        //   +0x0c key: version(4), key_len(4), key_cipher_type(4), key_flags(2), key_index(2), key[64] (80 bytes)
++        //   +0x5c ad_bssid[6], +0x62 pad(2), +0x64 ad_ssid_len(4), +0x68 ad_ssid[32]
++        // Also support alternate layout where ad_ssid_len is at +0x20 / +0x10 by validating printable SSID.
++        const uint8_t* ad = gp<uint8_t>(req.req_data);
++        auto try_ssid_at = [&](size_t len_off, size_t str_off) -> bool {
++          if (str_off + 32 > req.req_len) return false;
++          uint32_t slen = 0;
++          memcpy(&slen, ad + len_off, 4);
++          if (slen == 0 || slen > 32) return false;
++          for (uint32_t i = 0; i < slen; ++i) {
++            if (ad[str_off + i] < 0x20 || ad[str_off + i] > 0x7e) return false;
++          }
++          cmd.ssid_len = slen;
++          memcpy(cmd.ssid, ad + str_off, slen);
++          return true;
++        };
++        // Standard Darwin apple80211_assoc_data (packed):
++        // version(4) + mode(2) + auth_lower(2) + auth_upper(2) + key(version:4,len:4,cipher:4,flags:2,idx:2,key:64)
++        // Let's probe the known Darwin offsets (0x64/0x68, 0x60/0x64, 0x5c/0x60, 0x20/0x24, 0x10/0x14).
++        if (!try_ssid_at(0x64, 0x68) && !try_ssid_at(0x60, 0x64) &&
++            !try_ssid_at(0x5c, 0x60) && !try_ssid_at(0x20, 0x24)) {
++          try_ssid_at(0x10, 0x14);
++        }
++        // Extract key/passphrase if present (apple80211_key at +0x0c or +0x4c)
++        auto try_key_at = [&](size_t klen_off, size_t kstr_off) -> bool {
++          if (kstr_off + 64 > req.req_len) return false;
++          uint32_t klen = 0;
++          memcpy(&klen, ad + klen_off, 4);
++          if (klen < 8 || klen > 63) return false;
++          for (uint32_t i = 0; i < klen; ++i) {
++            if (ad[kstr_off + i] < 0x20 || ad[kstr_off + i] > 0x7e) return false;
++          }
++          cmd.psk_len = klen;
++          memcpy(cmd.psk, ad + kstr_off, klen);
++          return true;
++        };
++        if (!try_key_at(0x10, 0x1c) && !try_key_at(0x14, 0x20)) {
++          try_key_at(0x50, 0x5c);
++        }
++      }
++      if (cmd.ssid_len > 0) {
++        logf("ikernel: wifi: guest SIOCSA80211 ASSOCIATE ssid='%.*s' psk_len=%u",
++             static_cast<int>(cmd.ssid_len), reinterpret_cast<const char*>(cmd.ssid), cmd.psk_len);
++        if (g_shared) {
++          shm::Hold hold(g_shared->lock);
++          push_host_cmd_locked(cmd);
++        }
++        return Sys::ok();
++      }
+       Report r{};
+       current(&r);
+       if (g_shared && r.powered && r.associated) {
+@@ -700,7 +818,25 @@ Sys handle_set_a80211(const A80211Req& req) {
+       }
+       return Sys::ok();
+     }
+-    case 22:  // DISASSOCIATE
++    case 22: {  // DISASSOCIATE
++      logf("ikernel: wifi: guest SIOCSA80211 DISASSOCIATE");
++      if (g_shared) {
++        {
++          shm::Hold hold(g_shared->lock);
++          g_shared->report.associated = 0;
++          g_shared->report.ssid_len = 0;
++          HostCmd cmd{};
++          cmd.kind = kCmdDisassociate;
++          push_host_cmd_locked(cmd);
++          LinkChangedData lc{};
++          lc.down = 1;
++          push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
++          push_dl_event_locked(kKevDlLinkOff);
++        }
++        shm::futex_wake_all(&g_shared->event_seq);
++      }
++      return Sys::ok();
++    }
+     case 5:   // POWERSAVE
+     case 28:  // LOCALE
+     case 50:  // COUNTRY_CODE
+@@ -725,6 +861,30 @@ bool enabled() {
+   return g_shared && g_shared->enabled;
+ }
+ 
++void report_scan_list(const ScanEntry* entries, uint32_t count) {
++  if (!g_shared) return;
++  uint32_t n = std::min<uint32_t>(count, kMaxScanNetworks);
++  shm::Hold hold(g_shared->lock);
++  g_shared->scan_list_count = n;
++  if (n > 0 && entries) memcpy(g_shared->scan_list, entries, n * sizeof(ScanEntry));
++}
++
++uint32_t current_cmd_seq() {
++  return g_shared ? g_shared->cmd_seq.load(std::memory_order_acquire) : 0;
++}
++
++bool poll_host_cmd(uint32_t* seen_seq, HostCmd* out) {
++  if (!g_shared || !seen_seq || !out) return false;
++  const uint32_t cur = g_shared->cmd_seq.load(std::memory_order_acquire);
++  if (cur == *seen_seq) return false;
++  shm::Hold hold(g_shared->lock);
++  const uint32_t next = (cur > *seen_seq + kCmdRingSize) ? (cur - kCmdRingSize + 1) : (*seen_seq + 1);
++  const SharedCmd& slot = g_shared->cmds[(next - 1) % kCmdRingSize];
++  *out = slot.cmd;
++  *seen_seq = next;
++  return true;
++}
++
+ bool wait_for_report() {
+   using Clock = std::chrono::steady_clock;
+   const auto deadline = Clock::now() + std::chrono::seconds(2);
+diff --git a/kernel/wifi.h b/kernel/wifi.h
+index efcbe61..59dafb3 100644
+--- a/kernel/wifi.h
++++ b/kernel/wifi.h
+@@ -41,6 +41,38 @@ struct Report {
+ };
+ static_assert(sizeof(Report) == 84);
+ 
++// One nearby AP reported by the host in an 'IDWS' scan list packet.
++struct ScanEntry {
++  int32_t rssi;
++  uint32_t frequency;
++  uint32_t ssid_len;
++  uint8_t ssid[32];
++  uint8_t bssid[6];
++  uint8_t security;
++  uint8_t pad;
++};
++static_assert(sizeof(ScanEntry) == 52);
++
++// Guest -> Host Wi-Fi control command sent as 'IDWC' + HostCmd over --wifi-socket.
++enum CmdKind : uint32_t {
++  kCmdNone = 0,
++  kCmdPower = 1,        // arg: 1 = on, 0 = off
++  kCmdScan = 2,         // request host Wi-Fi rescan
++  kCmdAssociate = 3,    // connect to ssid (with optional psk)
++  kCmdDisassociate = 4, // disconnect current Wi-Fi network
++};
++
++struct HostCmd {
++  uint32_t kind;
++  uint32_t arg;
++  uint32_t ssid_len;
++  uint32_t psk_len;
++  uint8_t ssid[32];
++  uint8_t psk[64];
++};
++static_assert(sizeof(HostCmd) == 112);
++
++inline constexpr uint32_t kMaxScanNetworks = 32;
+ inline constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+ 
+ // Allocates shared arena state; call once before the first fork.
+@@ -56,6 +88,13 @@ bool wait_for_report();
+ // Updates the shared Wi-Fi state and emits Darwin kernel events on transitions.
+ void report(const Report& r);
+ 
++// Updates the cached list of nearby APs from the host ('IDWS').
++void report_scan_list(const ScanEntry* entries, uint32_t count);
++
++// Dequeues the next pending guest->host Wi-Fi control command (non-blocking).
++bool poll_host_cmd(uint32_t* seen_seq, HostCmd* out);
++uint32_t current_cmd_seq();
++
+ // Copies the latest Wi-Fi snapshot (returns a sensible fallback if no report arrived yet).
+ void current(Report* out);
+ bool powered();
 diff --git a/tools/fwprep/identity.go b/tools/fwprep/identity.go
 index 8ddc174..ed64b46 100644
 --- a/tools/fwprep/identity.go
