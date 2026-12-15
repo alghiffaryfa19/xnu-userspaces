@@ -480,7 +480,7 @@ index ea11777..f903906 100644
    vm::reserve_all();
 diff --git a/kernel/msm_gpu.cpp b/kernel/msm_gpu.cpp
 new file mode 100644
-index 0000000..dc1f70b
+index 0000000..1414e3b
 --- /dev/null
 +++ b/kernel/msm_gpu.cpp
 @@ -0,0 +1,825 @@
@@ -919,7 +919,7 @@ index 0000000..dc1f70b
 +            // Active display scanout surfaces are presented zero-copy via DMA-BUF (or lazily
 +            // flushed one-at-a-time on SwapEnd for wl_shm fallback), eliminating 60-84 MB/submit copies.
 +            b.gpu_dirty = true;
-+          } else if (b.user_address && (g_display_surfaces.empty() || iova_in_pm4(b))) {
++          } else if (b.user_address && iova_in_pm4(b)) {
 +            writebacks.push_back(res_id);
 +          }
 +        }

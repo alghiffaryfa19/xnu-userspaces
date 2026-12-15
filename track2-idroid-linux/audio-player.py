@@ -7,6 +7,7 @@ The link (upstream iDroid kernel/hostlink.h) sends a 16-byte header
 while something plays. The listener only exists once audiomxd has opened /dev/idroid-audio
 (iDroidAudio.driver installed in /Library/Audio/Plug-Ins/HAL), so this keeps retrying.
 """
+import os
 import shutil
 import socket
 import struct
@@ -19,12 +20,13 @@ MAGIC = 0x55414449  # 'IDAU'
 
 def player_cmd(rate: int, channels: int, bits: int) -> list[str]:
     fmt = {16: "s16", 24: "s24", 32: "s32"}.get(bits, "s16")
+    lat_ms = os.environ.get("IDROID_AUDIO_LATENCY_MS", "150")
     if shutil.which("pw-cat"):
         return ["pw-cat", "--playback", "--raw", "--rate", str(rate), "--channels", str(channels),
-                "--format", fmt, "--latency", "40ms", "-"]
+                "--format", fmt, "--latency", f"{lat_ms}ms", "-"]
     if shutil.which("pacat"):
         return ["pacat", "--playback", "--raw", f"--rate={rate}", f"--channels={channels}",
-                f"--format={fmt}le", "--latency-msec=40"]
+                f"--format={fmt}le", f"--latency-msec={lat_ms}"]
     return ["aplay", "-q", "-t", "raw", "-f", f"S{bits}_LE", "-r", str(rate), "-c", str(channels)]
 
 

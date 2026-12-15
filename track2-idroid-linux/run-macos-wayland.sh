@@ -12,8 +12,8 @@ export IDROID_PPI="${IDROID_PPI:-227}"
 export IDROID_WIN_WIDTH="${IDROID_WIN_WIDTH:-1152}"
 export IDROID_WIN_HEIGHT="${IDROID_WIN_HEIGHT:-720}"
 export IDROID_POINTER_MODE="mac"
-# macOS WindowServer (SkyLight) requires a Metal device (reims-graphics-mac.bundle via turnip)
-export IDROID_GPU_BACKEND="${IDROID_GPU_BACKEND:-turnip}"
+# macOS WindowServer (SkyLight) runs on NativeMetal (direct drm/msm Adreno 740 + zero-copy DMA-BUF)
+export IDROID_GPU_BACKEND="${IDROID_GPU_BACKEND:-nativemetal}"
 export IDROID_EXTRA_ARGS="--panel ${IDROID_WIDTH}x${IDROID_HEIGHT}@${IDROID_PPI} ${IDROID_EXTRA_ARGS:-}"
 
 exec "$ROOT_DIR/track2-idroid-linux/run-wayland.sh" --root "$MAC_ROOT" "$@"
