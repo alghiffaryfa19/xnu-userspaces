@@ -660,10 +660,10 @@ index ea11777..f903906 100644
    vm::reserve_all();
 diff --git a/kernel/msm_gpu.cpp b/kernel/msm_gpu.cpp
 new file mode 100644
-index 0000000..1414e3b
+index 0000000..0233ae2
 --- /dev/null
 +++ b/kernel/msm_gpu.cpp
-@@ -0,0 +1,825 @@
+@@ -0,0 +1,833 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Direct Linux drm/msm (/dev/dri/renderD128) backend for NativeAdrenoMetal.bundle.
 +// Answers NativeAdrenoMetal's IOKit DROIDVM_VIRTGPU_* tunnel (open type 0x4149)
@@ -1027,10 +1027,14 @@ index 0000000..1414e3b
 +
 +      // Scan PM4 command streams for literal 64-bit IOVAs of user_address BOs so we only
 +      // write back render targets actually targeted by this submit (instead of 100+ BOs).
++      // In compositor processes (WindowServer / backboardd), non-display IOSurfaces are
++      // read-only input textures from other apps and must never be written back.
++      const bool is_compositor = !g_display_surfaces.empty();
 +      uint64_t min_u_iova = UINT64_MAX, max_u_iova = 0;
 +      for (const auto& kv : g_bos) {
 +        const Bo& b = kv.second;
 +        if (b.user_address && b.shadow_ptr && b.iova) {
++          if (is_compositor && b.surface_id != 0) continue;
 +          if (b.iova < min_u_iova) min_u_iova = b.iova;
 +          if (b.iova + b.mapped_size > max_u_iova) max_u_iova = b.iova + b.mapped_size;
 +        }
@@ -1073,7 +1077,6 @@ index 0000000..1414e3b
 +        }
 +        bool is_display_fb = false;
 +        if (b.user_address && b.shadow_ptr) {
-+          const bool is_fb = b.size >= (4ull << 20);
 +          is_display_fb = (b.surface_id != 0) && (g_display_surfaces.count(b.surface_id) != 0);
 +          // Skip CPU->GPU upload for active display scanout framebuffers (GPU renders into
 +          // them). For all other IOSurfaces (including 12 MiB wallpaper from PosterBoard),
@@ -1099,7 +1102,7 @@ index 0000000..1414e3b
 +            // Active display scanout surfaces are presented zero-copy via DMA-BUF (or lazily
 +            // flushed one-at-a-time on SwapEnd for wl_shm fallback), eliminating 60-84 MB/submit copies.
 +            b.gpu_dirty = true;
-+          } else if (b.user_address && iova_in_pm4(b)) {
++          } else if (b.user_address && !(is_compositor && b.surface_id != 0) && iova_in_pm4(b)) {
 +            writebacks.push_back(res_id);
 +          }
 +        }
@@ -1171,7 +1174,7 @@ index 0000000..1414e3b
 +int32_t open(uint32_t type) {
 +  if (!g_enabled) return kIOReturnUnsupported;
 +  if (type == kOpenType) {
-+    std::lock_guard<std::mutex> hold(g_lock);
++    std::unique_lock<std::mutex> hold(g_lock);
 +    g_opens++;
 +    logf("ikernel: msm_gpu: open(0x4149) opens=%d", g_opens);
 +    return 0;
@@ -1186,13 +1189,13 @@ index 0000000..1414e3b
 +
 +void close(uint32_t type) {
 +  if (type != kOpenType) return;
-+  std::lock_guard<std::mutex> hold(g_lock);
++  std::unique_lock<std::mutex> hold(g_lock);
 +  if (g_opens > 0) g_opens--;
 +  if (g_opens == 0) cleanup_locked(true);
 +}
 +
 +void reset() {
-+  std::lock_guard<std::mutex> hold(g_lock);
++  std::unique_lock<std::mutex> hold(g_lock);
 +  cleanup_locked(true);
 +}
 +
@@ -1243,7 +1246,7 @@ index 0000000..1414e3b
 +  const uint8_t* payload = raw + 8;
 +  const size_t plen = struct_in.size() - 8;
 +
-+  std::lock_guard<std::mutex> hold(g_lock);
++  std::unique_lock<std::mutex> hold(g_lock);
 +  switch (op) {
 +    case kOpGetParam: {
 +      if (struct_out_max < 8) return kIOReturnBadArgument;
@@ -1396,7 +1399,12 @@ index 0000000..1414e3b
 +        wf.queueid = rec.queue_id;
 +        wf.timeout.tv_sec = ts.tv_sec + static_cast<int64_t>(total_ns / 1000000000ull);
 +        wf.timeout.tv_nsec = static_cast<int64_t>(total_ns % 1000000000ull);
-+        if (drm_ioctl(fd, DRM_IOCTL_MSM_WAIT_FENCE, &wf) != 0) {
++        // Release g_lock while waiting for Adreno GPU fence so other threads (and display
++        // DMA-BUF export) can pipeline submits without stalling on the completion waiter.
++        hold.unlock();
++        int wr = drm_ioctl(fd, DRM_IOCTL_MSM_WAIT_FENCE, &wf);
++        hold.lock();
++        if (wr != 0) {
 +          logf("ikernel: msm_gpu: WAIT_FENCE(q=%u f=%u) failed: %s", rec.queue_id, rec.drm_fence,
 +               strerror(errno));
 +        }
@@ -1445,13 +1453,13 @@ index 0000000..1414e3b
 +
 +void mark_display_surface(uint32_t surface_id) {
 +  if (!g_enabled || !surface_id) return;
-+  std::lock_guard<std::mutex> hold(g_lock);
++  std::unique_lock<std::mutex> hold(g_lock);
 +  g_display_surfaces.insert(surface_id);
 +}
 +
 +int export_surface_dmabuf(uint32_t surface_id, uint32_t* out_bo_handle) {
 +  if (!g_enabled || !surface_id) return -1;
-+  std::lock_guard<std::mutex> hold(g_lock);
++  std::unique_lock<std::mutex> hold(g_lock);
 +  if (g_drm_fd < 0) return -1;
 +  for (auto& kv : g_bos) {
 +    Bo& b = kv.second;
@@ -1476,7 +1484,7 @@ index 0000000..1414e3b
 +
 +void flush_surface(uint32_t surface_id) {
 +  if (!g_enabled || !surface_id) return;
-+  std::lock_guard<std::mutex> hold(g_lock);
++  std::unique_lock<std::mutex> hold(g_lock);
 +  for (auto& kv : g_bos) {
 +    Bo& b = kv.second;
 +    if (b.surface_id != surface_id || !b.gpu_dirty || !b.user_address || !b.shadow_ptr) continue;
