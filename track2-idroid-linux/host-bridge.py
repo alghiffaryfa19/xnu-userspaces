@@ -26,6 +26,7 @@ MAGIC_IDBT = 0x54424449  # 'IDBT'
 MAGIC_IDWF = 0x46574449  # 'IDWF'
 MAGIC_IDWS = 0x53574449  # 'IDWS'
 MAGIC_IDWC = 0x43574449  # 'IDWC'
+MAGIC_IDVL = 0x4C564449  # 'IDVL'
 
 # BatteryManager.BATTERY_STATUS_*
 BATT_STATUS_UNKNOWN = 1
@@ -511,9 +512,189 @@ def notify_loop(guest_root: str):
         time.sleep(2.0)
 
 
+def set_linux_brightness(pct: int):
+    pct = max(1, min(100, int(pct)))
+    # Try GNOME Settings Daemon D-Bus first (works without root on Wayland/GNOME)
+    r = subprocess.run(
+        [
+            "gdbus", "call", "--session",
+            "--dest", "org.gnome.SettingsDaemon.Power",
+            "--object-path", "/org/gnome/SettingsDaemon/Power",
+            "--method", "org.freedesktop.DBus.Properties.Set",
+            "org.gnome.SettingsDaemon.Power.Screen", "Brightness",
+            f"<int32 {pct}>",
+        ],
+        capture_output=True,
+        timeout=5,
+    )
+    if r.returncode == 0:
+        print(f"host-bridge: brightness -> {pct}% (GNOME D-Bus)", flush=True)
+        return
+    # Fallback: systemd-logind SetBrightness (works without root on CLI/headless/cage!)
+    for d in sorted(glob.glob("/sys/class/backlight/*")):
+        name = os.path.basename(d)
+        max_b = read_sysfs_int(os.path.join(d, "max_brightness"), 0)
+        if max_b > 0:
+            val = max(1, (max_b * pct) // 100)
+            subprocess.run(
+                [
+                    "gdbus", "call", "--system",
+                    "--dest", "org.freedesktop.login1",
+                    "--object-path", "/org/freedesktop/login1/session/auto",
+                    "--method", "org.freedesktop.login1.Session.SetBrightness",
+                    "backlight", name, str(val),
+                ],
+                capture_output=True,
+                timeout=5,
+            )
+            print(f"host-bridge: brightness -> {pct}% ({name}={val}/{max_b})", flush=True)
+            return
+
+
+def get_linux_volume():
+    """Returns (vol_float_0_to_1, muted_bool) via wpctl."""
+    out = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    m = re.search(r"Volume:\s*([0-9.]+)", out)
+    if not m:
+        return None
+    vol = max(0.0, min(1.0, float(m.group(1))))
+    muted = "[MUTED]" in out
+    return (0.0 if muted else vol)
+
+
+def set_linux_volume(vol: float):
+    vol = max(0.0, min(1.0, float(vol)))
+    if vol <= 0.001:
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"], capture_output=True, timeout=4)
+    else:
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], capture_output=True, timeout=4)
+        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{vol:.3f}"], capture_output=True, timeout=4)
+
+
+def volume_loop(vol_sock: str):
+    """Bidirectional macOS <-> Linux PipeWire audio volume bridge over volume.sock ('IDVL' + f32)."""
+    announced = False
+    while True:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(vol_sock)
+        except OSError:
+            time.sleep(0.5)
+            continue
+        try:
+            if not announced:
+                print(f"host-bridge: volume bridge connected ({vol_sock})", flush=True)
+                announced = True
+            last_host_vol = get_linux_volume()
+            if last_host_vol is not None:
+                s.sendall(struct.pack("<If", MAGIC_IDVL, last_host_vol))
+            next_poll = time.monotonic() + 1.5
+            rx = bytearray()
+            while True:
+                rlist, _, _ = select.select([s], [], [], 0.25)
+                if rlist:
+                    chunk = s.recv(256)
+                    if not chunk:
+                        break
+                    rx += chunk
+                    while len(rx) >= 8:
+                        magic, vol = struct.unpack("<If", rx[:8])
+                        del rx[:8]
+                        if magic == MAGIC_IDVL:
+                            set_linux_volume(vol)
+                            last_host_vol = max(0.0, min(1.0, vol))
+                now = time.monotonic()
+                if now >= next_poll:
+                    hv = get_linux_volume()
+                    if hv is not None and (last_host_vol is None or abs(hv - last_host_vol) >= 0.015):
+                        s.sendall(struct.pack("<If", MAGIC_IDVL, hv))
+                        last_host_vol = hv
+                    next_poll = now + 1.5
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+        time.sleep(1.0)
+
+
+def brightness_and_hostctl_loop(guest_root: str):
+    """Watches IOKit brightness.set and macOS hostctl command queue."""
+    if not guest_root or not os.path.isdir(guest_root):
+        return
+    shm_bright = os.path.abspath(os.path.join(guest_root, "..", ".ikernel-shm", "brightness.set"))
+    ctl_queue = os.path.join(guest_root, "private/tmp/idroid-hostctl.queue")
+    os.makedirs(os.path.dirname(ctl_queue), exist_ok=True)
+    open(ctl_queue, "a", encoding="utf-8").close()
+    last_bmtime = 0.0
+    ctl_pos = os.path.getsize(ctl_queue)
+    iface = detect_wifi_iface()
+    print("host-bridge: brightness + hostctl bridge active", flush=True)
+
+    while True:
+        # 1. Check IOKit brightness.set written by ikernel
+        try:
+            st = os.stat(shm_bright)
+            if st.st_mtime > last_bmtime:
+                last_bmtime = st.st_mtime
+                val = read_sysfs_int(shm_bright, -1)
+                if 0 <= val <= 100:
+                    set_linux_brightness(val)
+        except OSError:
+            pass
+
+        # 2. Check macOS hostctl command queue
+        try:
+            sz = os.path.getsize(ctl_queue)
+            if sz < ctl_pos:
+                ctl_pos = 0
+            if sz > ctl_pos:
+                with open(ctl_queue, "r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(ctl_pos)
+                    lines = f.read().splitlines()
+                    ctl_pos = f.tell()
+                for line in lines:
+                    parts = line.strip().split()
+                    if not parts:
+                        continue
+                    cmd = parts[0].lower()
+                    if cmd == "brightness" and len(parts) >= 2:
+                        try:
+                            set_linux_brightness(int(parts[1]))
+                        except ValueError:
+                            pass
+                    elif cmd == "volume" and len(parts) >= 2:
+                        try:
+                            set_linux_volume(int(parts[1]) / 100.0)
+                        except ValueError:
+                            pass
+                    elif cmd == "wifi" and len(parts) >= 2:
+                        sub = parts[1].lower()
+                        if sub in ("on", "off"):
+                            handle_wifi_cmd(iface, CMD_POWER, 1 if sub == "on" else 0, "", "")
+                        elif sub == "disconnect":
+                            handle_wifi_cmd(iface, CMD_DISASSOCIATE, 0, "", "")
+                        elif sub == "scan":
+                            handle_wifi_cmd(iface, CMD_SCAN, 0, "", "")
+                        elif sub == "connect" and len(parts) >= 3:
+                            ssid = parts[2]
+                            psk = parts[3] if len(parts) >= 4 else ""
+                            handle_wifi_cmd(iface, CMD_ASSOCIATE, 0, ssid, psk)
+                    elif cmd == "bt" and len(parts) >= 2:
+                        sub = parts[1].lower()
+                        if sub in ("on", "off"):
+                            subprocess.run(["bluetoothctl", "power", sub], capture_output=True, timeout=5)
+                            print(f"host-bridge: bluetooth -> {sub}", flush=True)
+        except OSError:
+            pass
+        time.sleep(0.15)
+
+
 def main() -> int:
     if len(sys.argv) < 3:
-        print(f"Usage: {sys.argv[0]} <battery.sock> <wifi.sock> [macos_root]", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} <battery.sock> <wifi.sock> [guest_root]", file=sys.stderr)
         return 2
     batt_sock, wifi_sock = sys.argv[1], sys.argv[2]
     guest_root = sys.argv[3] if len(sys.argv) >= 4 else ""
@@ -522,8 +703,10 @@ def main() -> int:
     tb.start()
     tw.start()
     if guest_root:
-        tn = threading.Thread(target=notify_loop, args=(guest_root,), daemon=True)
-        tn.start()
+        vol_sock = os.path.abspath(os.path.join(guest_root, "..", "volume.sock"))
+        threading.Thread(target=notify_loop, args=(guest_root,), daemon=True).start()
+        threading.Thread(target=volume_loop, args=(vol_sock,), daemon=True).start()
+        threading.Thread(target=brightness_and_hostctl_loop, args=(guest_root,), daemon=True).start()
     try:
         while True:
             time.sleep(3600)

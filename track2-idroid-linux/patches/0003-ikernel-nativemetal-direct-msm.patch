@@ -419,7 +419,7 @@ index 3482d6f..2b81120 100644
  bool configure_display(const char* spec) {
    if (!phone()) return false;
 diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
-index 7cd8622..17174d1 100644
+index 7cd8622..ee1c773 100644
 --- a/kernel/iokit.cpp
 +++ b/kernel/iokit.cpp
 @@ -27,6 +27,7 @@
@@ -465,6 +465,58 @@ index 7cd8622..17174d1 100644
      }
      if (old) iosurface::unhold(old);
    }
+@@ -2207,6 +2217,39 @@ const MotionSensor* motion_sensor_of(int node) {
+ // its ReportInterval, in microseconds, is how often its clients want samples, together (the
+ // most often any of them does), and 0 when none wants any: the host's sensor is turned on
+ // and off by it.
++void brightness_properties(const Request& rq) {
++  uint32_t count = 0;
++  if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
++  if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
++  uint64_t addr;
++  uint32_t size;
++  memcpy(&addr, rq.body + 4, 8);
++  memcpy(&size, rq.body + 4 + 12, 4);
++  Value v;
++  if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
++    return;
++  const Value* b = v.get("brightness");
++  if (!b) b = v.get("DisplayBrightness");
++  if (!b) {
++    if (const Value* params = v.get("IODisplayParameters")) b = params->get("brightness");
++  }
++  if (!b || b->t != Value::kNumber) return;
++  uint64_t raw = b->num;
++  // Normalize 0..65536 (0x10000) or 0..100 into 0..100
++  int pct = (raw > 100) ? static_cast<int>(std::min<uint64_t>(100, (raw * 100 + 32768) / 65536))
++                        : static_cast<int>(raw);
++  char bpath[path::kMax];
++  snprintf(bpath, sizeof bpath, "%s/brightness.set", path::shm_dir());
++  int fd = ::open(bpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++  if (fd >= 0) {
++    char buf[16];
++    int n = snprintf(buf, sizeof buf, "%d\n", pct);
++    if (n > 0) (void)::write(fd, buf, static_cast<size_t>(n));
++    ::close(fd);
++    logf("ikernel: brightness: guest set -> %d%% (raw=%llu)", pct, (unsigned long long)raw);
++  }
++}
++
+ void motion_properties(int node, const Request& rq) {
+   uint32_t count = 0;
+   if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
+@@ -3031,6 +3074,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+       if (rq.id == 2828 || rq.id == 2821) {
+         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
+         if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
++        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" ||
++                       conforms(g_nodes[n], "IOMobileFramebuffer") ||
++                       conforms(g_nodes[n], "IODisplay"))) {
++          brightness_properties(rq);
++        }
+         out.u32(0);  // result
+       }
+       return true;
 diff --git a/kernel/iosurface.cpp b/kernel/iosurface.cpp
 index 31a5c51..a7ddcd3 100644
 --- a/kernel/iosurface.cpp
@@ -1430,7 +1482,7 @@ index 0000000..d3ea201
 +
 +}  // namespace idroid::msm_gpu
 diff --git a/kernel/wifi.cpp b/kernel/wifi.cpp
-index 714fb29..172d98d 100644
+index 714fb29..7e886e7 100644
 --- a/kernel/wifi.cpp
 +++ b/kernel/wifi.cpp
 @@ -138,6 +138,7 @@ static_assert(sizeof(A80211Channel) == 12);
@@ -1537,14 +1589,28 @@ index 714fb29..172d98d 100644
      }
      case 103: {  // CURRENT_NETWORK
        if (!assoc) return Sys::fail(d::ENXIO_);
-@@ -629,9 +670,14 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
+@@ -629,9 +670,28 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
        if (!give_guest(req, &lc, sizeof lc)) return Sys::fail(d::EFAULT_);
        return Sys::ok();
      }
 -    default:
++    case 387: {  // macOS 27 airportd interface/chip query (37 bytes)
++      char name[37] = "en0";
++      if (!give_guest(req, name, sizeof name)) return Sys::fail(d::EFAULT_);
++      return Sys::ok();
++    }
++    case 552:  // macOS 27 airportd capability/state flag
++      req.req_val = r.powered ? 1 : 0;
++      memcpy(gp<void>(arg), &req, sizeof req);
++      return Sys::ok();
++    case 563: {  // macOS 27 airportd 4-byte state/power query
++      uint32_t v = r.powered ? 1u : 0u;
++      if (!give_guest(req, &v, sizeof v)) return Sys::fail(d::EFAULT_);
++      return Sys::ok();
++    }
 +    default: {
 +      static std::atomic<uint32_t> s_unhandled{0};
-+      if (s_unhandled.fetch_add(1, std::memory_order_relaxed) < 25) {
++      if (s_unhandled.fetch_add(1, std::memory_order_relaxed) < 40) {
 +        logf("ikernel: wifi: unhandled SIOCGA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
 +      }
        ILOG(kMissing, "SIOCGA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
@@ -1553,7 +1619,7 @@ index 714fb29..172d98d 100644
    }
  }
  
-@@ -660,6 +706,9 @@ Sys handle_set_a80211(const A80211Req& req) {
+@@ -660,6 +720,9 @@ Sys handle_set_a80211(const A80211Req& req) {
            g_shared->scan_index = 0;
            g_shared->scan_channel_count = ch_count;
            if (ch_count) memcpy(g_shared->scan_channels, ch_list, ch_count * sizeof(uint32_t));
@@ -1563,7 +1629,7 @@ index 714fb29..172d98d 100644
            push_80211_event_locked(kEvtScanDone);
          }
          shm::futex_wake_all(&g_shared->event_seq);
-@@ -667,16 +716,92 @@ Sys handle_set_a80211(const A80211Req& req) {
+@@ -667,16 +730,92 @@ Sys handle_set_a80211(const A80211Req& req) {
        return Sys::ok();
      }
      case 19: {  // POWER
@@ -1657,7 +1723,7 @@ index 714fb29..172d98d 100644
        Report r{};
        current(&r);
        if (g_shared && r.powered && r.associated) {
-@@ -700,7 +825,25 @@ Sys handle_set_a80211(const A80211Req& req) {
+@@ -700,14 +839,37 @@ Sys handle_set_a80211(const A80211Req& req) {
        }
        return Sys::ok();
      }
@@ -1684,7 +1750,20 @@ index 714fb29..172d98d 100644
      case 5:   // POWERSAVE
      case 28:  // LOCALE
      case 50:  // COUNTRY_CODE
-@@ -725,6 +868,30 @@ bool enabled() {
+       return Sys::ok();
+-    default:
++    default: {
++      static std::atomic<uint32_t> s_unhandled_set{0};
++      if (s_unhandled_set.fetch_add(1, std::memory_order_relaxed) < 25) {
++        logf("ikernel: wifi: unhandled SIOCSA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
++      }
+       ILOG(kMissing, "SIOCSA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
+       return Sys::ok();
++    }
+   }
+ }
+ 
+@@ -725,6 +887,30 @@ bool enabled() {
    return g_shared && g_shared->enabled;
  }
  

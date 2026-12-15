@@ -386,6 +386,11 @@ exec /usr/bin/tail -n 0 -F "$QUEUE" | while IFS="$(printf '\t')" read -r app tit
 done
 EOF
     chmod 0755 "$IDROID_ROOT/usr/local/bin/idroid-notify-agent"
+    cat > "$IDROID_ROOT/usr/local/bin/hostctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> /private/tmp/idroid-hostctl.queue
+EOF
+    chmod 0755 "$IDROID_ROOT/usr/local/bin/hostctl"
     cat > "$IDROID_ROOT/Library/LaunchAgents/com.idroid.notifybridge.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -395,6 +400,7 @@ EOF
 	<string>com.idroid.notifybridge</string>
 	<key>ProgramArguments</key>
 	<array>
+		<string>/bin/sh</string>
 		<string>/usr/local/bin/idroid-notify-agent</string>
 	</array>
 	<key>RunAtLoad</key>
