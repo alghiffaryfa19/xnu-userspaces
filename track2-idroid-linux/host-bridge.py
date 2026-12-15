@@ -452,8 +452,9 @@ def notify_loop(guest_root: str):
         return
     if not subprocess.run(["which", "dbus-monitor"], capture_output=True).returncode == 0:
         return
-    queue_path = os.path.join(guest_root, "private/tmp/idroid-notify.queue")
+    queue_path = os.path.join(guest_root, "private/var/db/idroid/notify.queue")
     os.makedirs(os.path.dirname(queue_path), exist_ok=True)
+    open(queue_path, "a", encoding="utf-8").close()
     print(f"host-bridge: Linux->macOS notification bridge active -> {queue_path}", flush=True)
 
     while True:
@@ -625,13 +626,13 @@ def brightness_and_hostctl_loop(guest_root: str):
     if not guest_root or not os.path.isdir(guest_root):
         return
     shm_bright = os.path.abspath(os.path.join(guest_root, "..", ".ikernel-shm", "brightness.set"))
-    ctl_queue = os.path.join(guest_root, "private/tmp/idroid-hostctl.queue")
+    ctl_queue = os.path.join(guest_root, "private/var/db/idroid/hostctl.queue")
     os.makedirs(os.path.dirname(ctl_queue), exist_ok=True)
     open(ctl_queue, "a", encoding="utf-8").close()
     last_bmtime = 0.0
     ctl_pos = os.path.getsize(ctl_queue)
     iface = detect_wifi_iface()
-    print("host-bridge: brightness + hostctl bridge active", flush=True)
+    print(f"host-bridge: brightness + hostctl bridge active -> {ctl_queue}", flush=True)
 
     while True:
         # 1. Check IOKit brightness.set written by ikernel

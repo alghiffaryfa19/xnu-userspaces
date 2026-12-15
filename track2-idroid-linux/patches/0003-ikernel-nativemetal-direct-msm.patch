@@ -419,7 +419,7 @@ index 3482d6f..2b81120 100644
  bool configure_display(const char* spec) {
    if (!phone()) return false;
 diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
-index 7cd8622..ee1c773 100644
+index 7cd8622..29d188b 100644
 --- a/kernel/iokit.cpp
 +++ b/kernel/iokit.cpp
 @@ -27,6 +27,7 @@
@@ -430,7 +430,42 @@ index 7cd8622..ee1c773 100644
  #include "hostlink.h"
  #include "iosurface.h"
  #include "ipc.h"
-@@ -554,11 +555,19 @@ void add_virtual_services() {
+@@ -540,6 +541,34 @@ void add_virtual_services() {
+     disk.name = disk.cls = "IOBlockStorageDriver";
+     disk.chain = {"IOBlockStorageDriver", "IOService", "IORegistryEntry", "OSObject"};
+     publish(std::move(disk));
++
++    bool have_bl = false;
++    for (const auto& nd : g_nodes)
++      if (nd.cls == "AppleARMBacklight") have_bl = true;
++    if (!have_bl) {
++      auto mk_str = [](const char* s) { Value v; v.t = Value::kString; v.s = s; return v; };
++      auto mk_num = [](uint64_t x) { Value v; v.t = Value::kNumber; v.num = x; v.bits = 64; return v; };
++      auto mk_bool = [](bool b) { Value v; v.t = Value::kBool; v.b = b; return v; };
++      auto mk_level = [&](uint64_t mn, uint64_t mx, uint64_t cur) {
++        Value d; d.t = Value::kDict;
++        d.dict = {{"min", mk_num(mn)}, {"max", mk_num(mx)}, {"value", mk_num(cur)}};
++        return d;
++      };
++      Value params; params.t = Value::kDict;
++      params.dict = {{"brightness", mk_level(0, 0x10000, 0x9000)}};
++      Node bl;
++      bl.name = bl.cls = "AppleARMBacklight";
++      bl.chain = {"AppleARMBacklight", "IODisplay", "IOService", "IORegistryEntry", "OSObject"};
++      bl.props.t = Value::kDict;
++      bl.props.dict = {{"IOProviderClass", mk_str("AppleARMIODevice")},
++                       {"backlight-control", mk_bool(true)},
++                       {"IODisplayParameters", std::move(params)}};
++      bl.id = ++top;
++      bl.planes = 1;
++      bl.parent = platform;
++      g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
++      g_nodes.push_back(std::move(bl));
++    }
+   }
+ 
+   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+@@ -554,11 +583,19 @@ void add_virtual_services() {
    n.name = n.cls = "RgfxAccelerator";
    n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
               "IOAccelerator", "IOService", "IORegistryEntry", "OSObject"};
@@ -455,7 +490,7 @@ index 7cd8622..ee1c773 100644
    publish(std::move(n));
  }
  
-@@ -1397,7 +1406,8 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool*
+@@ -1397,7 +1434,8 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool*
        std::lock_guard<std::mutex> hold(g_front.lock);
        old = g_front.id;
        g_front.id = surface_id;
@@ -465,7 +500,7 @@ index 7cd8622..ee1c773 100644
      }
      if (old) iosurface::unhold(old);
    }
-@@ -2207,6 +2217,39 @@ const MotionSensor* motion_sensor_of(int node) {
+@@ -2207,6 +2245,39 @@ const MotionSensor* motion_sensor_of(int node) {
  // its ReportInterval, in microseconds, is how often its clients want samples, together (the
  // most often any of them does), and 0 when none wants any: the host's sensor is turned on
  // and off by it.
@@ -505,7 +540,7 @@ index 7cd8622..ee1c773 100644
  void motion_properties(int node, const Request& rq) {
    uint32_t count = 0;
    if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
-@@ -3031,6 +3074,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+@@ -3031,6 +3102,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
        if (rq.id == 2828 || rq.id == 2821) {
          const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
          if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
@@ -1482,7 +1517,7 @@ index 0000000..d3ea201
 +
 +}  // namespace idroid::msm_gpu
 diff --git a/kernel/wifi.cpp b/kernel/wifi.cpp
-index 714fb29..7e886e7 100644
+index 714fb29..9605821 100644
 --- a/kernel/wifi.cpp
 +++ b/kernel/wifi.cpp
 @@ -138,6 +138,7 @@ static_assert(sizeof(A80211Channel) == 12);
@@ -1794,6 +1829,21 @@ index 714fb29..7e886e7 100644
  bool wait_for_report() {
    using Clock = std::chrono::steady_clock;
    const auto deadline = Clock::now() + std::chrono::seconds(2);
+@@ -914,6 +1100,14 @@ bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
+       return true;
+     }
+     *out = cmd == 0xc02869c9u ? handle_get_a80211(arg, req) : handle_set_a80211(req);
++    {
++      static std::atomic<uint32_t> s_trace{0};
++      if (s_trace.fetch_add(1, std::memory_order_relaxed) < 40) {
++        logf("ikernel: wifi: %s type=%d val=%d len=%u -> err=%d",
++             cmd == 0xc02869c9u ? "GET" : "SET", req.req_type, req.req_val, req.req_len,
++             out->err ? static_cast<int>(out->v0) : 0);
++      }
++    }
+     return true;
+   }
+   switch (cmd) {
 diff --git a/kernel/wifi.h b/kernel/wifi.h
 index efcbe61..59dafb3 100644
 --- a/kernel/wifi.h

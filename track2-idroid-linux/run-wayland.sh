@@ -374,11 +374,14 @@ rm -f "$BATT_SOCK" "$WIFI_SOCK"
 BRIDGE_ARGS=()
 if [ -f "$ROOT_DIR/track2-idroid-linux/host-bridge.py" ] && command -v python3 >/dev/null 2>&1; then
   if [ "$IS_MACOS" = "1" ]; then
-    # Ensure macOS Linux->macOS Notification Center agent is installed
-    mkdir -p "$IDROID_ROOT/usr/local/bin" "$IDROID_ROOT/Library/LaunchAgents" "$IDROID_ROOT/private/tmp"
+    # Ensure macOS Linux->macOS Notification Center agent & hostctl CLI are installed
+    mkdir -p "$IDROID_ROOT/usr/local/bin" "$IDROID_ROOT/Library/LaunchAgents" "$IDROID_ROOT/private/var/db/idroid"
+    chmod 0777 "$IDROID_ROOT/private/var/db/idroid"
+    touch "$IDROID_ROOT/private/var/db/idroid/notify.queue" "$IDROID_ROOT/private/var/db/idroid/hostctl.queue"
+    chmod 0666 "$IDROID_ROOT/private/var/db/idroid/notify.queue" "$IDROID_ROOT/private/var/db/idroid/hostctl.queue"
     cat > "$IDROID_ROOT/usr/local/bin/idroid-notify-agent" <<'EOF'
 #!/bin/sh
-QUEUE="/private/tmp/idroid-notify.queue"
+QUEUE="/private/var/db/idroid/notify.queue"
 touch "$QUEUE"
 exec /usr/bin/tail -n 0 -F "$QUEUE" | while IFS="$(printf '\t')" read -r app title body; do
   [ -z "$title$body" ] && continue
@@ -388,7 +391,7 @@ EOF
     chmod 0755 "$IDROID_ROOT/usr/local/bin/idroid-notify-agent"
     cat > "$IDROID_ROOT/usr/local/bin/hostctl" <<'EOF'
 #!/bin/sh
-echo "$*" >> /private/tmp/idroid-hostctl.queue
+echo "$*" >> /private/var/db/idroid/hostctl.queue
 EOF
     chmod 0755 "$IDROID_ROOT/usr/local/bin/hostctl"
     cat > "$IDROID_ROOT/Library/LaunchAgents/com.idroid.notifybridge.plist" <<'EOF'
