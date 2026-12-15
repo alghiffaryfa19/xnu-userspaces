@@ -1430,7 +1430,7 @@ index 0000000..d3ea201
 +
 +}  // namespace idroid::msm_gpu
 diff --git a/kernel/wifi.cpp b/kernel/wifi.cpp
-index 714fb29..a2b3b90 100644
+index 714fb29..172d98d 100644
 --- a/kernel/wifi.cpp
 +++ b/kernel/wifi.cpp
 @@ -138,6 +138,7 @@ static_assert(sizeof(A80211Channel) == 12);
@@ -1481,7 +1481,16 @@ index 714fb29..a2b3b90 100644
  // Per-process PF_SYSTEM SYSPROTO_EVENT sockets.
  struct KevSocket {
    int guest_fd;
-@@ -604,17 +622,38 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
+@@ -447,6 +465,8 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
+       return Sys::ok();
+     }
+     case 19: {  // POWER
++      req.req_val = r.powered ? 1 : 0;
++      memcpy(gp<void>(arg), &req, sizeof req);
+       struct { uint32_t version, num_radios, state[4]; } ans = {1, 1, {r.powered ? 1u : 0u, 0, 0, 0}};
+       if (!give_guest(req, &ans, sizeof ans)) return Sys::fail(d::EFAULT_);
+       return Sys::ok();
+@@ -604,17 +624,38 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
        if (!give_guest(req, &ans, sizeof ans)) return Sys::fail(d::EFAULT_);
        return Sys::ok();
      }
@@ -1528,7 +1537,23 @@ index 714fb29..a2b3b90 100644
      }
      case 103: {  // CURRENT_NETWORK
        if (!assoc) return Sys::fail(d::ENXIO_);
-@@ -660,6 +699,9 @@ Sys handle_set_a80211(const A80211Req& req) {
+@@ -629,9 +670,14 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
+       if (!give_guest(req, &lc, sizeof lc)) return Sys::fail(d::EFAULT_);
+       return Sys::ok();
+     }
+-    default:
++    default: {
++      static std::atomic<uint32_t> s_unhandled{0};
++      if (s_unhandled.fetch_add(1, std::memory_order_relaxed) < 25) {
++        logf("ikernel: wifi: unhandled SIOCGA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
++      }
+       ILOG(kMissing, "SIOCGA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
+       return Sys::fail(d::EOPNOTSUPP_);
++    }
+   }
+ }
+ 
+@@ -660,6 +706,9 @@ Sys handle_set_a80211(const A80211Req& req) {
            g_shared->scan_index = 0;
            g_shared->scan_channel_count = ch_count;
            if (ch_count) memcpy(g_shared->scan_channels, ch_list, ch_count * sizeof(uint32_t));
@@ -1538,7 +1563,7 @@ index 714fb29..a2b3b90 100644
            push_80211_event_locked(kEvtScanDone);
          }
          shm::futex_wake_all(&g_shared->event_seq);
-@@ -667,16 +709,92 @@ Sys handle_set_a80211(const A80211Req& req) {
+@@ -667,16 +716,92 @@ Sys handle_set_a80211(const A80211Req& req) {
        return Sys::ok();
      }
      case 19: {  // POWER
@@ -1632,7 +1657,7 @@ index 714fb29..a2b3b90 100644
        Report r{};
        current(&r);
        if (g_shared && r.powered && r.associated) {
-@@ -700,7 +818,25 @@ Sys handle_set_a80211(const A80211Req& req) {
+@@ -700,7 +825,25 @@ Sys handle_set_a80211(const A80211Req& req) {
        }
        return Sys::ok();
      }
@@ -1659,7 +1684,7 @@ index 714fb29..a2b3b90 100644
      case 5:   // POWERSAVE
      case 28:  // LOCALE
      case 50:  // COUNTRY_CODE
-@@ -725,6 +861,30 @@ bool enabled() {
+@@ -725,6 +868,30 @@ bool enabled() {
    return g_shared && g_shared->enabled;
  }
  

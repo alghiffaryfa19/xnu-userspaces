@@ -434,15 +434,96 @@ def wifi_loop(sock_path: str):
         time.sleep(0.5)
 
 
+def sanitize_field(s: str) -> str:
+    return (
+        s.replace("\\", " ")
+        .replace('"', "'")
+        .replace("\t", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()[:240]
+    )
+
+
+def notify_loop(guest_root: str):
+    """Forwards Linux org.freedesktop.Notifications D-Bus calls into macOS Notification Center."""
+    if not guest_root or not os.path.isdir(guest_root):
+        return
+    if not subprocess.run(["which", "dbus-monitor"], capture_output=True).returncode == 0:
+        return
+    queue_path = os.path.join(guest_root, "private/tmp/idroid-notify.queue")
+    os.makedirs(os.path.dirname(queue_path), exist_ok=True)
+    print(f"host-bridge: Linux->macOS notification bridge active -> {queue_path}", flush=True)
+
+    while True:
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [
+                    "dbus-monitor",
+                    "--session",
+                    "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            in_notify = False
+            strings = []
+            # Notify signature: (s app_name, u replaces_id, s app_icon, s summary, s body, as actions, a{sv} hints, i expire)
+            # So the first 4 top-level string args are: [0]=app_name, [1]=app_icon, [2]=summary, [3]=body
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if line.startswith("method call ") and "member=Notify" in line:
+                    in_notify = True
+                    strings = []
+                    continue
+                if not in_notify:
+                    continue
+                if line.startswith("string \""):
+                    val = line[8:-1] if line.endswith('"') else line[8:]
+                    strings.append(val)
+                    if len(strings) == 4:
+                        app = sanitize_field(strings[0] or "Linux")
+                        title = sanitize_field(strings[2] or app)
+                        body = sanitize_field(strings[3])
+                        if title or body:
+                            try:
+                                if os.path.exists(queue_path) and os.path.getsize(queue_path) > 262144:
+                                    open(queue_path, "w", encoding="utf-8").close()
+                                with open(queue_path, "a", encoding="utf-8") as qf:
+                                    qf.write(f"{app}\t{title}\t{body}\n")
+                                    qf.flush()
+                            except OSError:
+                                pass
+                        in_notify = False
+                elif line.startswith("array [") or line.startswith("method "):
+                    in_notify = False
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            if proc:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        time.sleep(2.0)
+
+
 def main() -> int:
     if len(sys.argv) < 3:
-        print(f"Usage: {sys.argv[0]} <battery.sock> <wifi.sock>", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} <battery.sock> <wifi.sock> [macos_root]", file=sys.stderr)
         return 2
     batt_sock, wifi_sock = sys.argv[1], sys.argv[2]
+    guest_root = sys.argv[3] if len(sys.argv) >= 4 else ""
     tb = threading.Thread(target=battery_loop, args=(batt_sock,), daemon=True)
     tw = threading.Thread(target=wifi_loop, args=(wifi_sock,), daemon=True)
     tb.start()
     tw.start()
+    if guest_root:
+        tn = threading.Thread(target=notify_loop, args=(guest_root,), daemon=True)
+        tn.start()
     try:
         while True:
             time.sleep(3600)

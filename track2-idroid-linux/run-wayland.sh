@@ -373,7 +373,44 @@ WIFI_SOCK="$LOG_DIR/wifi.sock"
 rm -f "$BATT_SOCK" "$WIFI_SOCK"
 BRIDGE_ARGS=()
 if [ -f "$ROOT_DIR/track2-idroid-linux/host-bridge.py" ] && command -v python3 >/dev/null 2>&1; then
-  python3 "$ROOT_DIR/track2-idroid-linux/host-bridge.py" "$BATT_SOCK" "$WIFI_SOCK" >> "$LOG_FILE" 2>&1 < /dev/null &
+  if [ "$IS_MACOS" = "1" ]; then
+    # Ensure macOS Linux->macOS Notification Center agent is installed
+    mkdir -p "$IDROID_ROOT/usr/local/bin" "$IDROID_ROOT/Library/LaunchAgents" "$IDROID_ROOT/private/tmp"
+    cat > "$IDROID_ROOT/usr/local/bin/idroid-notify-agent" <<'EOF'
+#!/bin/sh
+QUEUE="/private/tmp/idroid-notify.queue"
+touch "$QUEUE"
+exec /usr/bin/tail -n 0 -F "$QUEUE" | while IFS="$(printf '\t')" read -r app title body; do
+  [ -z "$title$body" ] && continue
+  /usr/bin/osascript -e "display notification \"$body\" with title \"$title\" subtitle \"$app\"" >/dev/null 2>&1 &
+done
+EOF
+    chmod 0755 "$IDROID_ROOT/usr/local/bin/idroid-notify-agent"
+    cat > "$IDROID_ROOT/Library/LaunchAgents/com.idroid.notifybridge.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.idroid.notifybridge</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/idroid-notify-agent</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+</dict>
+</plist>
+EOF
+    chmod 0644 "$IDROID_ROOT/Library/LaunchAgents/com.idroid.notifybridge.plist"
+    python3 "$ROOT_DIR/track2-idroid-linux/host-bridge.py" "$BATT_SOCK" "$WIFI_SOCK" "$IDROID_ROOT" >> "$LOG_FILE" 2>&1 < /dev/null &
+  else
+    python3 "$ROOT_DIR/track2-idroid-linux/host-bridge.py" "$BATT_SOCK" "$WIFI_SOCK" >> "$LOG_FILE" 2>&1 < /dev/null &
+  fi
   BRIDGE_PID=$!
   BRIDGE_ARGS=(--battery-socket "$BATT_SOCK" --wifi-socket "$WIFI_SOCK")
 fi
