@@ -117,12 +117,13 @@ jobs:
           cabi_src = cabi_cpp.read_text(encoding="utf-8")
           anchor = "    if (ctx->ir3->gen >= 7) {"
           assert anchor in cabi_src, "Could not find ctx->ir3->gen >= 7 anchor in air_to_nir_cabi.cpp"
-          cap_snippet = """    for (struct ir3_compiler *c : {ctx->ir3, ctx->ir3_safe, ctx->ir3_gfx, ctx->ir3_gfx_safe}) {
-        if (!c) continue;
-        if (c->max_const_geom > 252u) c->max_const_geom = 252u;
-        if (c->max_const_frag > 252u) c->max_const_frag = 252u;
-    }
-"""
+          cap_snippet = (
+              "    for (struct ir3_compiler *c : {ctx->ir3, ctx->ir3_safe, ctx->ir3_gfx, ctx->ir3_gfx_safe}) {\n"
+              "        if (!c) continue;\n"
+              "        if (c->max_const_geom > 252u) c->max_const_geom = 252u;\n"
+              "        if (c->max_const_frag > 252u) c->max_const_frag = 252u;\n"
+              "    }\n"
+          )
           cabi_src = cabi_src.replace(anchor, cap_snippet + anchor, 1)
           cabi_cpp.write_text(cabi_src, encoding="utf-8")
           print(f"Patched {cabi_cpp} with per-stage 252-vec4 constlen cap")
