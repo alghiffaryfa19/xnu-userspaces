@@ -109,6 +109,23 @@ jobs:
               if old in ffi_src:
                   ffi_src = ffi_src.replace(old, new)
           ffi_rs.write_text(ffi_src, encoding="utf-8")
+
+          # Cap per-stage IR3 const file (max_const_geom / max_const_frag) to 252 vec4s so
+          # independently compiled VS+FS pairs (e.g. macOS 27.2.1 SkyLight fixed_vert_lph_gen +
+          # fixed_frag_lph_cpf) never exceed A740's 512-vec4 combined constant file budget.
+          cabi_cpp = nm_root / "cpp/air-to-nir/src/air_to_nir_cabi.cpp"
+          cabi_src = cabi_cpp.read_text(encoding="utf-8")
+          anchor = "    if (ctx->ir3->gen >= 7) {"
+          assert anchor in cabi_src, "Could not find ctx->ir3->gen >= 7 anchor in air_to_nir_cabi.cpp"
+          cap_snippet = """    for (struct ir3_compiler *c : {ctx->ir3, ctx->ir3_safe, ctx->ir3_gfx, ctx->ir3_gfx_safe}) {
+        if (!c) continue;
+        if (c->max_const_geom > 252u) c->max_const_geom = 252u;
+        if (c->max_const_frag > 252u) c->max_const_frag = 252u;
+    }
+"""
+          cabi_src = cabi_src.replace(anchor, cap_snippet + anchor, 1)
+          cabi_cpp.write_text(cabi_src, encoding="utf-8")
+          print(f"Patched {cabi_cpp} with per-stage 252-vec4 constlen cap")
           PY
 
       - name: Build libnative_metal_v2_ffi.a for arm64e-apple-darwin

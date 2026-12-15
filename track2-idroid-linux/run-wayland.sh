@@ -81,8 +81,15 @@ if [ ! -d "$IDROID_ROOT/sbin" ] || [ ! -x "$IDROID_ROOT/sbin/launchd" ]; then
   exit 1
 fi
 
-# Auto-install NativeAdrenoMetal.bundle if requested
-if [ "$GPU_BACKEND" = "nativemetal" ] && [ ! -f "$BUNDLE_NM/NativeAdrenoMetal" ]; then
+# Detect whether target rootfs is macOS vs iOS/iPadOS
+IS_MACOS=0
+if [ "${IDROID_POINTER_MODE:-}" = "mac" ] || \
+   grep -q "macOS" "$IDROID_ROOT/System/Library/CoreServices/SystemVersion.plist" 2>/dev/null; then
+  IS_MACOS=1
+fi
+
+# Auto-install NativeAdrenoMetal.bundle if requested (iOS flat layout only; macOS handled below)
+if [ "$GPU_BACKEND" = "nativemetal" ] && [ "$IS_MACOS" = "0" ] && [ ! -f "$BUNDLE_NM/NativeAdrenoMetal" ]; then
   for cand in \
     "$ROOT_DIR/nativemetal-ios-bundle/NativeAdrenoMetal.bundle" \
     "$ROOT_DIR/NativeAdrenoMetal.bundle"; do
@@ -97,12 +104,6 @@ if [ "$GPU_BACKEND" = "nativemetal" ] && [ ! -f "$BUNDLE_NM/NativeAdrenoMetal" ]
 fi
 
 # Auto-install reims-graphics.bundle if requested
-# Detect whether target rootfs is macOS vs iOS/iPadOS
-IS_MACOS=0
-if [ "${IDROID_POINTER_MODE:-}" = "mac" ] || \
-   grep -q "macOS" "$IDROID_ROOT/System/Library/CoreServices/SystemVersion.plist" 2>/dev/null; then
-  IS_MACOS=1
-fi
 
 if [ "$GPU_BACKEND" = "turnip" ]; then
   if [ "$IS_MACOS" = "1" ]; then
@@ -265,6 +266,7 @@ case "$GPU_BACKEND" in
         for cand in \
           "$ROOT_DIR/NativeAdrenoMetal-mac.bundle" \
           "$ROOT_DIR/nativemetal-mac-bundle/NativeAdrenoMetal-mac.bundle" \
+          "$ROOT_DIR/nativemetal-mac-bundle" \
           "$ROOT_DIR/work/idroid-mac/NativeAdrenoMetal-mac.bundle"; do
           if [ -f "$cand/Contents/MacOS/NativeAdrenoMetal" ]; then
             echo "Installing macOS NativeAdrenoMetal.bundle from $cand -> $BUNDLE_NM"
