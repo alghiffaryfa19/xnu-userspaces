@@ -415,6 +415,7 @@ pub fn connect_idroid(
 
     let mut pointer_down = false;
     let mut pointer_buttons: u32 = 0;
+    let mut touch_menubar = false;
     let mac_pointer = std::env::var("IDROID_POINTER_MODE").map(|v| v == "mac").unwrap_or(false);
     let pw = panel_w.max(1) as f32;
     let ph = panel_h.max(1) as f32;
@@ -433,25 +434,28 @@ pub fn connect_idroid(
         let snap_down_y = |y: f32| if y >= 0.95 { 0.995 } else if y <= 0.03 { 0.005 } else { y };
         let res = match ev.kind {
             InputKind::TouchDown => {
-                if mac_pointer {
-                    // macOS Menu Bar (Apple logo, Control Center, Battery, status icons) and
-                    // AppKit controls respond reliably to mouse pointer clicks (IDPT).
+                if mac_pointer && ny <= 0.045 {
+                    // Top Menu Bar (Apple logo, Control Center, Battery, status icons) needs
+                    // pointer click (IDPT); the rest of the screen uses native macOS touchscreen (IDTC).
+                    touch_menubar = true;
                     pointer_buttons |= 1u32;
                     let _ = send_pointer_packet(s, 0, nx, ny);
                     send_pointer_packet(s, pointer_buttons, nx, ny)
                 } else {
-                    send_touch_packet(s, ev.id % 5, 0, nx, snap_down_y(ny))
+                    touch_menubar = false;
+                    send_touch_packet(s, ev.id % 5, 0, nx, if mac_pointer { ny } else { snap_down_y(ny) })
                 }
             }
             InputKind::TouchMotion => {
-                if mac_pointer {
+                if mac_pointer && touch_menubar {
                     send_pointer_packet(s, pointer_buttons, nx, ny)
                 } else {
                     send_touch_packet(s, ev.id % 5, 1, nx, ny)
                 }
             }
             InputKind::TouchUp => {
-                if mac_pointer {
+                if mac_pointer && touch_menubar {
+                    touch_menubar = false;
                     pointer_buttons &= !1u32;
                     send_pointer_packet(s, pointer_buttons, nx, ny)
                 } else {
