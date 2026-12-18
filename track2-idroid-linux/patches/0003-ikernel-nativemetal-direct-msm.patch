@@ -162,3 +162,17 @@ index 6e0f3c8..5fee019 100644
      uint32_t w = 0, h = 0;
      uint64_t hash = scan(&out, &w, &h);
      if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
+diff --git a/kernel/proc.cpp b/kernel/proc.cpp
+index 6b15cce..2a29e36 100644
+--- a/kernel/proc.cpp
++++ b/kernel/proc.cpp
+@@ -1416,6 +1416,9 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels) {
+ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                 int early_appex) {
+   if (total_kb <= 0) return 0;
++  // On Linux desktops with ample free swap (>= 1 GiB) and >= 256 MiB available RAM,
++  // avoid killing WebKit/daemons/extensions unnecessarily (prevents respawn storms & Safari blanks).
++  if (swap_free_kb >= 1024L * 1024 && avail_kb >= 256L * 1024) return 0;
+   const long pct = avail_kb * 100 / total_kb;
+   const ShedLevels levels = shed_levels(total_kb);
+   if (pct < levels.severe_pct) return 16;
