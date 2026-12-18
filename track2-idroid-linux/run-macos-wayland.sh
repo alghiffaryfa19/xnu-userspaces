@@ -5,9 +5,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MAC_ROOT="$ROOT_DIR/work/idroid-mac/root"
 
 # MacBook Pro 14" PROLED XDR (Mac17,9, J714sAP): macOS 27.2.1 (26B131)
-# 1800x1200@227 (3:2, @2x = 900x600 pt: fits all macOS windows cleanly, 1140x760 Wayland window)
-export IDROID_WIDTH="${IDROID_WIDTH:-1800}"
-export IDROID_HEIGHT="${IDROID_HEIGHT:-1200}"
+# 2280x1520@227 (3:2, @2x = 1140x760 pt: exact 1:1 logical match with 1140x760 Wayland window)
+export IDROID_WIDTH="${IDROID_WIDTH:-2280}"
+export IDROID_HEIGHT="${IDROID_HEIGHT:-1520}"
 export IDROID_PPI="${IDROID_PPI:-227}"
 export IDROID_WIN_WIDTH="${IDROID_WIN_WIDTH:-1140}"
 export IDROID_WIN_HEIGHT="${IDROID_WIN_HEIGHT:-760}"

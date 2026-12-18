@@ -1,5 +1,5 @@
 diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
-index 6e0f3c8..b571995 100644
+index 6e0f3c8..5fee019 100644
 --- a/kernel/hostlink.cpp
 +++ b/kernel/hostlink.cpp
 @@ -32,7 +32,11 @@
@@ -75,7 +75,7 @@ index 6e0f3c8..b571995 100644
 +    } else if (magic == kZeroCopyMagic) {
 +      pthread_mutex_lock(&g_lock);
 +      client->zero_copy = w[0] != 0;
-+      client->dmabuf = (w[0] >= 2) && client->is_unix;
++      client->dmabuf = (w[1] != 0 || w[0] >= 2) && client->is_unix;
 +      pthread_cond_broadcast(&g_cond);
 +      pthread_mutex_unlock(&g_lock);
 +      continue;
