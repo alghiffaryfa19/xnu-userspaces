@@ -287,6 +287,31 @@ pub mod iokit {
     }
 
     /// Lock-free `WAIT_FENCE` over OneiOS `DROIDVM_VIRTGPU_WAIT_FENCE` (ring 0).
+    pub fn call_tunnel_raw(
+        _connect: IoConnect,
+        _selector: u32,
+        abi_method: u32,
+        _input: &[u8],
+        _output: &mut [u8],
+    ) -> Result<usize, XnuAdrenoError> {
+        Err(XnuAdrenoError::UnsupportedMethod(abi_method))
+    }
+
+    pub fn map_cpu_view_raw(
+        _connect: IoConnect,
+        _token: u32,
+    ) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        Err(XnuAdrenoError::UnsupportedMethod(method::BO_CPU_MAP))
+    }
+
+    pub fn unmap_cpu_view_raw(
+        _connect: IoConnect,
+        _token: u32,
+        _addr: *mut u8,
+    ) -> Result<(), XnuAdrenoError> {
+        Err(XnuAdrenoError::UnsupportedMethod(method::BO_CPU_UNMAP))
+    }
+
     pub fn wait_fence_tunnel_raw(
         connect: IoConnect,
         selector: u32,
@@ -727,7 +752,9 @@ pub mod iokit {
         }
 
         pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
-            Some((self.connect, self.selector))
+            // Return None so UniXNU/NativeMetal >= 677cdbb routes all BO alloc/free/map/submit/wait
+            // calls through IoKitAdrenoTransport (0x4149 DROIDVM_VIRTGPU) instead of raw 'NTNL' tunnels.
+            None
         }
 
         pub const fn is_mailbox(&self) -> bool {
