@@ -427,9 +427,14 @@ EOF
   BRIDGE_ARGS=(--battery-socket "$BATT_SOCK" --wifi-socket "$WIFI_SOCK")
 fi
 
+PANEL_SOCK="$IDROID_ROOT/../.ikernel-shm/panel.sock"
+mkdir -p "$(dirname "$PANEL_SOCK")"
+rm -f "$PANEL_SOCK" 2>/dev/null || true
+
 setsid "$IKERNEL" \
   --root "$IDROID_ROOT" \
   --panel-port "$PANEL_PORT" \
+  --panel-socket "$PANEL_SOCK" \
   --refresh "$REFRESH_HZ" \
   "${BRIDGE_ARGS[@]}" \
   "${GPU_ARGS[@]}" \
@@ -437,10 +442,9 @@ setsid "$IKERNEL" \
   /sbin/launchd >> "$LOG_FILE" 2>&1 < /dev/null &
 IK_PID=$!
 
-rm -f "$IDROID_ROOT/../.ikernel-shm/panel.sock" 2>/dev/null || true
 "$WAYLAND_DISP" \
   --proto idroid \
-  --idroid-addr "${IDROID_PANEL_ADDR:-unix:$IDROID_ROOT/../.ikernel-shm/panel.sock}" \
+  --idroid-addr "${IDROID_PANEL_ADDR:-unix:$PANEL_SOCK}" \
   --width "${IDROID_WIDTH:-1170}" \
   --height "${IDROID_HEIGHT:-2532}" \
   --window-width "${IDROID_WIN_WIDTH:-340}" \

@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       repository:
-        description: "NativeMetal repository (zus12873/NativeMetal or UniXNU/NativeMetal)"
+        description: "NativeMetal repository (UniXNU/NativeMetal or zus12873/NativeMetal)"
         required: false
-        default: "zus12873/NativeMetal"
+        default: "UniXNU/NativeMetal"
         type: choice
         options:
-          - zus12873/NativeMetal
           - UniXNU/NativeMetal
+          - zus12873/NativeMetal
       nativemetal_ref:
-        description: "Git ref/branch (huanmeng/main for zus12873, main for UniXNU)"
+        description: "Git ref/branch (main for UniXNU, huanmeng/main for zus12873)"
         required: false
-        default: "huanmeng/main"
+        default: "main"
       macos_min_version:
         description: "Minimum macOS deployment target"
         required: false
@@ -43,11 +43,11 @@ jobs:
           "$PWD/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging
           "$PWD/mesa-venv/bin/meson" --version
 
-      - name: Checkout NativeMetal (${{ inputs.repository || 'zus12873/NativeMetal' }} @ ${{ inputs.nativemetal_ref || 'huanmeng/main' }})
+      - name: Checkout NativeMetal (${{ inputs.repository || 'UniXNU/NativeMetal' }} @ ${{ inputs.nativemetal_ref || 'main' }})
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.repository || 'zus12873/NativeMetal' }}
-          ref: ${{ inputs.nativemetal_ref || 'huanmeng/main' }}
+          repository: ${{ inputs.repository || 'UniXNU/NativeMetal' }}
+          ref: ${{ inputs.nativemetal_ref || 'main' }}
           path: nativemetal
 
       - name: Patch Rust backend-xnu-adreno with iDroid/OneiOS direct drm/msm transport (0x4149)
@@ -57,17 +57,27 @@ jobs:
 
           nm_root = pathlib.Path("nativemetal")
           addon = pathlib.Path("track1-oneios-linux/nativemetal-ios/oneios_virtgpu_transport.rs").read_text(encoding="utf-8")
-          # Switch cfg gate from ios -> macos for our macOS arm64e bundle
-          addon = addon.replace('#[cfg(target_os = "ios")]', '#[cfg(target_os = "macos")]')
+          # Enable for both macOS and iOS targets (matches UniXNU/NativeMetal >= 677cdbb)
+          addon = addon.replace(
+              '#[cfg(target_os = "ios")]',
+              '#[cfg(any(target_os = "macos", target_os = "ios"))]',
+          )
 
           transport_rs = nm_root / "rust/backend-xnu-adreno/src/transport.rs"
           src = transport_rs.read_text(encoding="utf-8")
 
-          # Replace the upstream UniXNU bare-metal #[cfg(target_os = "macos")] pub mod iokit { ... }
+          # Replace the upstream UniXNU bare-metal pub mod iokit { ... }
           # with our 0x4149 DROIDVM_VIRTGPU transport that talks directly to ikernel's msm_gpu.cpp
-          start_marker = '#[cfg(target_os = "macos")]\npub mod iokit {'
-          idx = src.find(start_marker)
-          assert idx != -1, "Could not find macOS pub mod iokit in transport.rs"
+          start_markers = [
+              '#[cfg(any(target_os = "macos", target_os = "ios"))]\npub mod iokit {',
+              '#[cfg(target_os = "macos")]\npub mod iokit {',
+          ]
+          idx = -1
+          for m in start_markers:
+              idx = src.find(m)
+              if idx != -1:
+                  break
+          assert idx != -1, "Could not find macOS/iOS pub mod iokit in transport.rs"
 
           # Find matching closing brace of pub mod iokit { ... }
           depth = 0

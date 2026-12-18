@@ -332,18 +332,22 @@ def read_linux_wifi(iface: str):
 
     scan_body = bytearray()
     for e_rssi, e_freq, e_ssid_b, e_bssid, e_sec in scan_entries:
+        # Matches upstream iDroid wifi::ScanEntry (564 bytes):
+        # int32 rssi, uint32 frequency, uint16 capability, uint8 security, uint8 ssid_len,
+        # uint8 ssid[32], uint8 bssid[6], uint16 ie_len, uint8 ies[512]
         scan_body += struct.pack(
-            "<iII32s6sBB",
+            "<iIHBB32s6sH512s",
             e_rssi,
             e_freq,
+            0,
+            e_sec,
             len(e_ssid_b),
             e_ssid_b.ljust(32, b"\x00"),
             e_bssid,
-            e_sec,
             0,
+            b"\x00" * 512,
         )
-    scan_pkt = struct.pack("<II", MAGIC_IDWS, len(scan_entries)) + bytes(scan_body)
-    return report_pkt, scan_pkt, (powered, associated, ssid_b.decode("utf-8", errors="ignore"), len(scan_entries))
+    return report_pkt, bytes(scan_body), len(scan_entries), (powered, associated, ssid_b.decode("utf-8", errors="ignore"), len(scan_entries))
 
 
 def handle_wifi_cmd(iface: str, kind: int, arg: int, ssid: str, psk: str):
@@ -381,13 +385,15 @@ def wifi_loop(sock_path: str):
             continue
         try:
             last_report = None
-            last_scan = None
+            last_scan_body = None
+            scan_seq = 0
+            pending_scan_seq = None
             next_poll = 0.0
             rx_buf = bytearray()
             while True:
                 now = time.monotonic()
                 if now >= next_poll:
-                    report_pkt, scan_pkt, summary = read_linux_wifi(iface)
+                    report_pkt, scan_body, scan_count, summary = read_linux_wifi(iface)
                     if not announced:
                         print(
                             f"host-bridge: wifi connected (iface={iface}, powered={summary[0]}, "
@@ -395,9 +401,13 @@ def wifi_loop(sock_path: str):
                             flush=True,
                         )
                         announced = True
-                    if scan_pkt != last_scan:
+                    if pending_scan_seq is not None or scan_body != last_scan_body:
+                        seq = pending_scan_seq if pending_scan_seq is not None else (scan_seq + 1)
+                        scan_seq = max(scan_seq, seq)
+                        pending_scan_seq = None
+                        scan_pkt = struct.pack("<III", MAGIC_IDWS, seq, scan_count) + scan_body
                         s.sendall(scan_pkt)
-                        last_scan = scan_pkt
+                        last_scan_body = scan_body
                     if report_pkt != last_report:
                         s.sendall(report_pkt)
                         last_report = report_pkt
@@ -409,22 +419,24 @@ def wifi_loop(sock_path: str):
                     if not chunk:
                         break
                     rx_buf += chunk
-                    while len(rx_buf) >= 116:
-                        magic, kind, arg, ssid_len, psk_len, ssid_raw, psk_raw = struct.unpack(
-                            "<IIIII32s64s", rx_buf[:116]
-                        )
-                        del rx_buf[:116]
+                    # Upstream iDroid wifi::Command (16 bytes): magic ('IDWC'), seq, op, arg
+                    while len(rx_buf) >= 16:
+                        magic, seq, op, arg = struct.unpack("<IIII", rx_buf[:16])
+                        del rx_buf[:16]
                         if magic != MAGIC_IDWC:
                             rx_buf.clear()
                             break
-                        ssid = ssid_raw[: min(ssid_len, 32)].decode("utf-8", errors="ignore")
-                        psk = psk_raw[: min(psk_len, 64)].decode("utf-8", errors="ignore")
-                        try:
-                            handle_wifi_cmd(iface, kind, arg, ssid, psk)
-                        except (OSError, subprocess.SubprocessError) as e:
-                            print(f"host-bridge: wifi cmd error: {e}", flush=True)
-                        # Force immediate status refresh after command
-                        next_poll = 0.0
+                        if op == 1:  # kCmdScan
+                            try:
+                                subprocess.run(
+                                    ["nmcli", "dev", "wifi", "rescan", "ifname", iface],
+                                    capture_output=True,
+                                    timeout=8,
+                                )
+                            except (OSError, subprocess.SubprocessError) as e:
+                                print(f"host-bridge: wifi scan error: {e}", flush=True)
+                            pending_scan_seq = seq
+                            next_poll = 0.0
         except OSError:
             pass
         finally:
