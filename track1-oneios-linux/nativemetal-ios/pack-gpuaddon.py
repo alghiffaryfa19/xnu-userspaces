@@ -204,11 +204,10 @@ def main() -> int:
             info = macho_info(data)
             if info is not None:
                 ps, cdh = info
-                if ps != PAGE_SHIFT:
-                    ident = f"com.unixnu.{bundle_stem.lower()}"
-                    data, cdh = resign_macho_4k(data, ident)
-                    p.write_bytes(data)
-                    print(f"Re-signed {rel} with 4 KiB pages (was {1<<ps} B): CDHash {cdh}")
+                ident = f"com.unixnu.{bundle_stem.lower()}"
+                data, cdh = resign_macho_4k(data, ident)
+                p.write_bytes(data)
+                print(f"Signed {rel} with OneiOS 4 KiB adhoc signature (was {1<<ps} B): CDHash {cdh}")
                 cdhashes.append((cdh, f"addons/{bundle_stem}.bundle/{rel}"))
             files.append((f"addons/{bundle_stem}.bundle/{rel}", mode, data))
     files.append((f"addons/{bundle_stem}.publish", 0o644, b"1\n"))
