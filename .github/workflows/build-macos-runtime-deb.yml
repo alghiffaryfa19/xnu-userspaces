@@ -33,24 +33,34 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake g++ make pkg-config golang-go \
+            cmake g++ make pkg-config \
             libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev libegl-dev \
             liblzma-dev zlib1g-dev
 
-      - name: Build ikernel (tiann/iDroid + Native 0x4147 ABI v2 patch) and fwprep
+      - name: Setup Go 1.26 for fwprep
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+
+      - name: Build ikernel (tiann/iDroid @ 941ea1d + Native 0x4147 ABI v2 patch) and fwprep
         run: |
-          mkdir -p out-linux/bin
-          git clone --depth 1 https://github.com/tiann/iDroid.git idroid-src
+          OUT_BIN="$PWD/out-linux/bin"
+          mkdir -p "$OUT_BIN" idroid-src
+          git -C idroid-src init -q
+          git -C idroid-src remote add origin https://github.com/tiann/iDroid.git
+          git -C idroid-src fetch --depth 1 origin 941ea1d4c49580e6adbac595aa1f4024939dc6e5
+          git -C idroid-src checkout -q FETCH_HEAD
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0003-ikernel-nativemetal-direct-msm.patch"
 
           cmake -S idroid-src -B build-ikernel -DCMAKE_BUILD_TYPE=Release
           cmake --build build-ikernel --target ikernel -j"$(nproc)"
-          install -m 0755 build-ikernel/ikernel out-linux/bin/ikernel
+          install -m 0755 build-ikernel/ikernel "$OUT_BIN/ikernel"
 
           # Ensure fwprep install.go routes all Mac* models (e.g. Mac17,9) to macOS cryptex paths
           sed -i 's/\*device == "MacBookAir10,1"/strings.HasPrefix(*device, "Mac")/g' idroid-src/tools/fwprep/install.go || true
-          (cd idroid-src && go build -o "$PWD/../out-linux/bin/fwprep" ./tools/fwprep)
-          chmod 0755 out-linux/bin/fwprep
+          (cd idroid-src/tools/fwprep && GOTOOLCHAIN=auto go build -o "$OUT_BIN/fwprep" .)
+          chmod 0755 "$OUT_BIN/fwprep"
 
       - name: Build xnu-wayland-display
         run: |
