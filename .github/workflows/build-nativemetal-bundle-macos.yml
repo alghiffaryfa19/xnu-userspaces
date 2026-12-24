@@ -50,54 +50,53 @@ jobs:
           ref: ${{ inputs.nativemetal_ref || 'main' }}
           path: nativemetal
 
-      - name: Patch Rust backend-xnu-adreno with iDroid/OneiOS direct drm/msm transport (0x4149)
+      - name: Apply OneiOS NativeMetal V2 patches and 7.3 GiB / A740 tuning (Native 0x4147 ABI v2)
         run: |
+          # Keep UniXNU/NativeMetal's native 0x4147 ('NTNL') IOKit transport intact —
+          # ikernel's msm_gpu.cpp now speaks NativeAdreno ABI v2 (0x4147) directly with
+          # unlocked wait_fence_handle(), IOConnectMapMemory64, and SUBMIT_MANIFEST_FLEX.
+          mkdir -p oneios-patches
+          BASE_URL="https://raw.githubusercontent.com/Abhiranjan0001/OneiOS/native-runtime/ikernel-rust/userland/metal/nativemetal/patches"
+          PATCHES=(
+            0003-pm4-empty-dispatch-noop.patch
+            0004-pm4-threadgroup-size.patch
+            0005-v2-drop-bad-threadgroup-dispatch.patch
+            0009-pm4-br-only-rb-regs.patch
+            0011-pm4-fb-fetch-raster-order.patch
+            0012-pm4-a740-clear-sync-full-barrier.patch
+            0020-air-shuffle-and-fill-imageblock-types.patch
+            0021-air-packed-imageblock-simdgroup-builtins.patch
+            0022-air-integer-min3-max3.patch
+            0023-v2-hardware-cubic-filter.patch
+            0024-air-required-constants-in-use.patch
+            0026-air-odd-width-vectors.patch
+            0027-air-imageblock-2d-array-and-element-type.patch
+            0028-air-block-read-texture.patch
+            0030-air-fc-used-by-reachable.patch
+            0031-air-fc-name-256.patch
+            0032-ir3-trees-within-budget.patch
+            0033-air-unsigned-saturating.patch
+          )
+          APPLIED=0
+          SKIPPED=0
+          for p in "${PATCHES[@]}"; do
+            if curl -fsSL "$BASE_URL/$p" -o "oneios-patches/$p"; then
+              if git -C nativemetal apply --check "../oneios-patches/$p" 2>/dev/null; then
+                git -C nativemetal apply "../oneios-patches/$p"
+                echo "Applied OneiOS patch: $p"
+                APPLIED=$((APPLIED + 1))
+              else
+                echo "Skipped (already upstreamed or context shifted): $p"
+                SKIPPED=$((SKIPPED + 1))
+              fi
+            fi
+          done
+          echo "OneiOS V2 patches summary: applied=$APPLIED skipped=$SKIPPED"
+
           python3 - <<'PY'
-          import pathlib, re
+          import pathlib
 
           nm_root = pathlib.Path("nativemetal")
-          addon = pathlib.Path("track1-oneios-linux/nativemetal-ios/oneios_virtgpu_transport.rs").read_text(encoding="utf-8")
-          # Enable for both macOS and iOS targets (matches UniXNU/NativeMetal >= 677cdbb)
-          addon = addon.replace(
-              '#[cfg(target_os = "ios")]',
-              '#[cfg(any(target_os = "macos", target_os = "ios"))]',
-          )
-
-          transport_rs = nm_root / "rust/backend-xnu-adreno/src/transport.rs"
-          src = transport_rs.read_text(encoding="utf-8")
-
-          # Replace the upstream UniXNU bare-metal pub mod iokit { ... }
-          # with our 0x4149 DROIDVM_VIRTGPU transport that talks directly to ikernel's msm_gpu.cpp
-          start_markers = [
-              '#[cfg(any(target_os = "macos", target_os = "ios"))]\npub mod iokit {',
-              '#[cfg(target_os = "macos")]\npub mod iokit {',
-          ]
-          idx = -1
-          for m in start_markers:
-              idx = src.find(m)
-              if idx != -1:
-                  break
-          assert idx != -1, "Could not find macOS/iOS pub mod iokit in transport.rs"
-
-          # Find matching closing brace of pub mod iokit { ... }
-          depth = 0
-          end_idx = -1
-          i = src.find("{", idx)
-          while i < len(src):
-              ch = src[i]
-              if ch == "{":
-                  depth += 1
-              elif ch == "}":
-                  depth -= 1
-                  if depth == 0:
-                      end_idx = i + 1
-                      break
-              i += 1
-          assert end_idx != -1, "Unbalanced braces in pub mod iokit"
-
-          new_src = src[:idx] + addon.strip() + "\n" + src[end_idx:]
-          transport_rs.write_text(new_src, encoding="utf-8")
-          print(f"Replaced macOS pub mod iokit in {transport_rs} ({end_idx - idx} -> {len(addon)} bytes)")
 
           # Trim resident memory limits for 7.3 GiB host tablet (Xiaomi Pad 6S Pro)
           ffi_rs = nm_root / "rust/native-metal-v2-ffi/src/lib.rs"

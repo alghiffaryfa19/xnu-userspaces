@@ -442,6 +442,11 @@ setsid "$IKERNEL" \
   /sbin/launchd >> "$LOG_FILE" 2>&1 < /dev/null &
 IK_PID=$!
 
+DISP_EXTRA_ARGS=()
+if [ "${IDROID_FULLSCREEN:-0}" != "1" ]; then
+  DISP_EXTRA_ARGS+=(--floating)
+fi
+
 "$WAYLAND_DISP" \
   --proto idroid \
   --idroid-addr "${IDROID_PANEL_ADDR:-unix:$PANEL_SOCK}" \
@@ -450,7 +455,7 @@ IK_PID=$!
   --window-width "${IDROID_WIN_WIDTH:-340}" \
   --window-height "${IDROID_WIN_HEIGHT:-736}" \
   --buffer-scale "${IDROID_SCALE:-2}" \
-  --floating \
+  "${DISP_EXTRA_ARGS[@]}" \
   --hz "$REFRESH_HZ" >> "$LOG_FILE" 2>&1 < /dev/null &
 DISP_PID=$!
 
