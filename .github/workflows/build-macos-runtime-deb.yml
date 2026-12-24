@@ -129,6 +129,11 @@ jobs:
           XNU_DIR="/opt/xnu-userspaces"
           MAC_ROOT="$XNU_DIR/work/idroid-mac/root"
           FWPREP="$XNU_DIR/work/runtime/bin/fwprep"
+          LOG_DIR="$XNU_DIR/work/idroid/session"
+          mkdir -p "$LOG_DIR"
+          SETUP_LOG="$LOG_DIR/setup.log"
+          exec > >(tee -a "$SETUP_LOG") 2>&1
+          echo "=== setup-macos-userspace started at $(date -Is) ==="
 
           echo "=========================================================="
           echo "   First-Boot Setup: macOS 27 Userspace (Xiaomi Pad 6S Pro)"
@@ -230,14 +235,23 @@ jobs:
           fi
 
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-          mkdir -p "$XDG_RUNTIME_DIR"
+          mkdir -p "$XDG_RUNTIME_DIR" "$XNU_DIR/work/idroid/session"
           chmod 0700 "$XDG_RUNTIME_DIR"
           systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber.service 2>/dev/null || true
 
+          CAGE_LOG="$XNU_DIR/work/idroid/session/cage.log"
+          echo "=== start-macos-userspace at $(date -Is) ===" > "$CAGE_LOG"
           export WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}"
           export IDROID_GPU_BACKEND="${IDROID_GPU_BACKEND:-nativemetal}"
           export IDROID_FULLSCREEN=1
-          exec cage -s -- "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh"
+          cage -s -- "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh" >> "$CAGE_LOG" 2>&1
+          RC=$?
+          echo "=== cage exited rc=$RC at $(date -Is) ===" >> "$CAGE_LOG"
+          if [ "$RC" -ne 0 ]; then
+            echo "macOS/Cage keluar dengan kode $RC."
+            echo "Log: /var/log/macos-userspace.log & $CAGE_LOG"
+            exec /bin/bash -l
+          fi
           EOF
           chmod 0755 "$PKG/usr/local/bin/start-macos-userspace"
 
@@ -251,9 +265,10 @@ jobs:
           echo "   [1] macOS 27 Userspace (NativeMetal + Cage)  [Default]"
           echo "   [2] Linux CLI Shell (Debian Trixie ARM64)"
           echo "   [3] First-Boot Setup / Install macOS"
-          echo "   [4] Reboot"
+          echo "   [4] Lihat Log Debug (last-run.log & cage.log)"
+          echo "   [5] Reboot"
           echo "=========================================================="
-          printf "Pilih [1/2/3/4] (otomatis masuk macOS dalam 5 detik): "
+          printf "Pilih [1/2/3/4/5] (otomatis masuk macOS dalam 5 detik): "
 
           CHOICE=""
           if read -r -t 5 -n 1 CHOICE; then
@@ -265,13 +280,27 @@ jobs:
 
           case "${CHOICE:-1}" in
             2|c|C)
-              echo "Masuk ke Linux CLI Shell. Ketik 'start-macos-userspace' atau 'setup-macos-userspace' kapan saja."
+              echo "Masuk ke Linux CLI Shell."
+              echo "  Jalankan macOS : start-macos-userspace"
+              echo "  Setup macOS    : setup-macos-userspace"
+              echo "  Log ikernel    : /var/log/macos-userspace.log"
+              echo "  Log Cage       : /var/log/macos-cage.log"
+              echo "  Log Setup      : /var/log/macos-setup.log"
               exec /bin/bash -l
               ;;
             3|s|S)
               exec /usr/local/bin/setup-macos-userspace
               ;;
-            4|r|R)
+            4|l|L)
+              echo "=== /var/log/macos-cage.log (tail -n 30) ==="
+              tail -n 30 /var/log/macos-cage.log 2>/dev/null || echo "(belum ada)"
+              echo "=== /var/log/macos-userspace.log (tail -n 50) ==="
+              tail -n 50 /var/log/macos-userspace.log 2>/dev/null || echo "(belum ada)"
+              echo ""
+              read -r -p "Tekan Enter untuk masuk CLI shell..." _
+              exec /bin/bash -l
+              ;;
+            5|r|R)
               sudo /sbin/reboot
               ;;
             *)
@@ -302,6 +331,9 @@ jobs:
           mkdir -p /opt/xnu-userspaces/work/idroid/session /opt/xnu-userspaces/work/idroid-mac
           chmod -R a+rX /opt/xnu-userspaces
           chmod 0777 /opt/xnu-userspaces/work /opt/xnu-userspaces/work/idroid /opt/xnu-userspaces/work/idroid/session /opt/xnu-userspaces/work/idroid-mac
+          ln -sfn /opt/xnu-userspaces/work/idroid/session/last-run.log /var/log/macos-userspace.log
+          ln -sfn /opt/xnu-userspaces/work/idroid/session/cage.log /var/log/macos-cage.log
+          ln -sfn /opt/xnu-userspaces/work/idroid/session/setup.log /var/log/macos-setup.log
           EOF
           chmod 0755 "$PKG/DEBIAN/postinst"
 

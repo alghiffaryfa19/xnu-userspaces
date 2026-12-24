@@ -454,10 +454,10 @@ index fbafefa..3b23b30 100644
    vm::reserve_all();
 diff --git a/kernel/msm_gpu.cpp b/kernel/msm_gpu.cpp
 new file mode 100644
-index 0000000..5e46b1a
+index 0000000..9e6a4ca
 --- /dev/null
 +++ b/kernel/msm_gpu.cpp
-@@ -0,0 +1,1365 @@
+@@ -0,0 +1,1375 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Direct Linux drm/msm (/dev/dri/renderD128) backend for NativeAdrenoMetal.bundle.
 +// Answers NativeAdrenoMetal's IOKit DROIDVM_VIRTGPU_* tunnel (open type 0x4149)
@@ -938,6 +938,16 @@ index 0000000..5e46b1a
 +      return kIOReturnUnsupported;
 +  }
 +}
++
++#ifndef MSM_PARAM_HIGHEST_BANK_BIT
++#define MSM_PARAM_HIGHEST_BANK_BIT 0x10
++#endif
++#ifndef MSM_PARAM_UBWC_SWIZZLE
++#define MSM_PARAM_UBWC_SWIZZLE 0x12
++#endif
++#ifndef MSM_PARAM_MACROTILE_MODE
++#define MSM_PARAM_MACROTILE_MODE 0x13
++#endif
 +
 +static uint32_t g_default_queue = 0;
 +
