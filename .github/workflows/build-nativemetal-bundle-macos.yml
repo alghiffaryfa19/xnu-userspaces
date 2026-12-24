@@ -1,6 +1,7 @@
 name: Build NativeAdrenoMetal.bundle for macOS arm64e (Direct drm/msm)
 
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       repository:

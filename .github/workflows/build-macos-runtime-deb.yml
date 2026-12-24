@@ -1,0 +1,325 @@
+name: Build xnu-macos-runtime_arm64.deb (ikernel 0x4147 + fwprep + display + NativeMetal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Debian package version (e.g. 0.2.0)"
+        required: false
+        default: "0.2.0"
+      publish_release:
+        description: "Publish to GitHub Release tag runtime-latest"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-nativemetal-macos:
+    name: Build NativeAdrenoMetal-mac.bundle (arm64e, 0x4147 + OneiOS V2)
+    uses: ./.github/workflows/build-nativemetal-bundle-macos.yml
+
+  build-linux-runtime:
+    name: Build Linux ARM64 runtime (ikernel + fwprep + xnu-wayland-display)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout xnu-userspaces
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ make pkg-config golang-go \
+            libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev libegl-dev \
+            liblzma-dev zlib1g-dev
+
+      - name: Build ikernel (tiann/iDroid + Native 0x4147 ABI v2 patch) and fwprep
+        run: |
+          mkdir -p out-linux/bin
+          git clone --depth 1 https://github.com/tiann/iDroid.git idroid-src
+          git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0003-ikernel-nativemetal-direct-msm.patch"
+
+          cmake -S idroid-src -B build-ikernel -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-ikernel --target ikernel -j"$(nproc)"
+          install -m 0755 build-ikernel/ikernel out-linux/bin/ikernel
+
+          # Ensure fwprep install.go routes all Mac* models (e.g. Mac17,9) to macOS cryptex paths
+          sed -i 's/\*device == "MacBookAir10,1"/strings.HasPrefix(*device, "Mac")/g' idroid-src/tools/fwprep/install.go || true
+          (cd idroid-src && go build -o "$PWD/../out-linux/bin/fwprep" ./tools/fwprep)
+          chmod 0755 out-linux/bin/fwprep
+
+      - name: Build xnu-wayland-display
+        run: |
+          cargo build --manifest-path crates/xnu-wayland-display/Cargo.toml --release
+          install -m 0755 crates/xnu-wayland-display/target/release/xnu-wayland-display out-linux/bin/xnu-wayland-display
+          ls -lh out-linux/bin/
+
+      - name: Upload Linux ARM64 runtime binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-runtime
+          path: out-linux/bin
+          retention-days: 7
+
+  package-deb:
+    name: Package xnu-macos-runtime_arm64.deb
+    runs-on: ubuntu-24.04-arm
+    needs: [build-nativemetal-macos, build-linux-runtime]
+    steps:
+      - name: Checkout xnu-userspaces
+        uses: actions/checkout@v4
+
+      - name: Download Linux ARM64 runtime binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-arm64-runtime
+          path: stage-linux
+
+      - name: Download NativeAdrenoMetal-mac.bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: nativemetal-mac-bundle
+          path: stage-nativemetal
+
+      - name: Build xnu-macos-runtime_arm64.deb
+        run: |
+          VER="${{ inputs.version || '0.2.0' }}-$(date -u +%Y%m%d)+${GITHUB_SHA::7}"
+          PKG="pkg-root"
+          mkdir -p \
+            "$PKG/DEBIAN" \
+            "$PKG/opt/xnu-userspaces/work/runtime/bin" \
+            "$PKG/opt/xnu-userspaces/track2-idroid-linux" \
+            "$PKG/opt/xnu-userspaces/nativemetal-mac-bundle" \
+            "$PKG/usr/local/bin"
+
+          # Binaries
+          install -m 0755 stage-linux/ikernel "$PKG/opt/xnu-userspaces/work/runtime/bin/ikernel"
+          install -m 0755 stage-linux/fwprep "$PKG/opt/xnu-userspaces/work/runtime/bin/fwprep"
+          install -m 0755 stage-linux/xnu-wayland-display "$PKG/opt/xnu-userspaces/work/runtime/bin/xnu-wayland-display"
+
+          # NativeAdrenoMetal-mac.bundle
+          cp -a stage-nativemetal/. "$PKG/opt/xnu-userspaces/nativemetal-mac-bundle/"
+          chmod 0755 "$PKG/opt/xnu-userspaces/nativemetal-mac-bundle/Contents/MacOS/NativeAdrenoMetal"
+
+          # Runtime scripts
+          install -m 0755 track2-idroid-linux/run-wayland.sh "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
+          install -m 0755 track2-idroid-linux/run-macos-wayland.sh "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
+          install -m 0755 track2-idroid-linux/host-bridge.py "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
+          install -m 0755 track2-idroid-linux/audio-player.py "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
+
+          # First-boot setup script (download & prepare macOS ONLY — zero compiling!)
+          cat > "$PKG/usr/local/bin/setup-macos-userspace" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          XNU_DIR="/opt/xnu-userspaces"
+          MAC_ROOT="$XNU_DIR/work/idroid-mac/root"
+          FWPREP="$XNU_DIR/work/runtime/bin/fwprep"
+
+          echo "=========================================================="
+          echo "   First-Boot Setup: macOS 27 Userspace (Xiaomi Pad 6S Pro)"
+          echo "=========================================================="
+          echo "Runtime & NativeAdrenoMetal.bundle sudah terpasang (tanpa compile)."
+          echo ""
+
+          AVAIL_GB=$(df -BG --output=avail "$XNU_DIR" | tail -n 1 | tr -dc '0-9')
+          echo "[1/4] Ruang penyimpanan tersedia: ${AVAIL_GB} GB"
+          if [ "${AVAIL_GB:-0}" -lt 35 ]; then
+            echo "PERINGATAN: Ruang kosong kurang dari 35 GB. Pastikan partisi linux sudah di-expand."
+            read -r -p "Tetap lanjutkan? [y/N] " cont
+            [[ "${cont:-n}" =~ ^[Yy]$ ]] || exit 1
+          fi
+
+          echo "[2/4] Mengecek koneksi internet..."
+          if ! ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1; then
+            echo "Belum tersambung internet. Membuka nmtui untuk koneksi Wi-Fi..."
+            nmtui || true
+            if ! ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1; then
+              echo "ERROR: Koneksi internet belum tersedia. Hubungkan Wi-Fi lalu jalankan 'setup-macos-userspace'."
+              exit 1
+            fi
+          fi
+          echo "Koneksi internet OK."
+
+          mkdir -p "$XNU_DIR/work/idroid-mac" "$XNU_DIR/work/idroid/session"
+
+          if [ ! -d "$MAC_ROOT/System" ]; then
+            echo "[3/4] Download & ekstrak macOS 27.2.1 (Mac17,9)..."
+            echo "Masukkan URL/path IPSW macOS (kosongkan untuk download otomatis via fwprep):"
+            read -r -p "IPSW URL/Path [auto]: " IPSW_SRC
+            if [ -n "${IPSW_SRC:-}" ]; then
+              "$FWPREP" install -device Mac17,9 -root "$MAC_ROOT" -ipsw "$IPSW_SRC"
+            else
+              "$FWPREP" install -device Mac17,9 -root "$MAC_ROOT"
+            fi
+            "$FWPREP" cache -root "$MAC_ROOT"
+            "$FWPREP" data -root "$MAC_ROOT"
+
+            # Enable macOS 27 MenuBarAgent + Spotlight Apps launcher + pin Apps in Dock
+            python3 - "$MAC_ROOT" <<'PY'
+          import pathlib, plistlib, shutil, sys
+          root = pathlib.Path(sys.argv[1])
+          orig = root / "System/Library/LaunchAgents.orig/com.apple.MenuBarAgent.plist"
+          dst = root / "System/Library/LaunchAgents/com.apple.MenuBarAgent.plist"
+          if orig.exists() and dst.exists():
+              dst.chmod(0o644)
+              shutil.copy2(orig, dst)
+          ff = root / "Library/Preferences/FeatureFlags/Domain"
+          ff.mkdir(parents=True, exist_ok=True)
+          (ff / "MenuBar.plist").write_bytes(plistlib.dumps({"MenuBarQFA": {"Enabled": True}}, fmt=plistlib.FMT_XML))
+          (ff / "IntelligenceFlow.plist").write_bytes(plistlib.dumps({"Campo": {"Enabled": False}}, fmt=plistlib.FMT_XML))
+          dock_p = root / "Users/darwin/Library/Preferences/com.apple.dock.plist"
+          if dock_p.exists():
+              dock = plistlib.loads(dock_p.read_bytes())
+              apps = dock.get("persistent-apps", [])
+              if "Apps" not in [a.get("tile-data", {}).get("file-label") for a in apps]:
+                  apps.insert(0, {"tile-type": "file-tile", "tile-data": {"file-label": "Apps", "file-type": 41, "file-data": {"_CFURLString": "file:///System/Applications/Apps.app", "_CFURLStringType": 15}}})
+                  dock["persistent-apps"] = apps
+                  dock_p.write_bytes(plistlib.dumps(dock, fmt=plistlib.FMT_BINARY))
+          PY
+            find "$XNU_DIR/work/idroid-mac" -maxdepth 2 -name "*.dmg.aea" -delete 2>/dev/null || true
+          else
+            echo "[3/4] Rootfs macOS sudah ada di $MAC_ROOT."
+          fi
+
+          echo "[4/4] Memasang NativeAdrenoMetal.bundle ke rootfs macOS..."
+          mkdir -p "$MAC_ROOT/System/Library/Extensions"
+          rm -rf "$MAC_ROOT/System/Library/Extensions/NativeAdrenoMetal.bundle"
+          cp -a "$XNU_DIR/nativemetal-mac-bundle" "$MAC_ROOT/System/Library/Extensions/NativeAdrenoMetal.bundle"
+          chmod 0755 "$MAC_ROOT/System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
+
+          echo ""
+          echo "✅ Setup macOS selesai!"
+          read -r -p "Langsung masuk ke macOS 27 Userspace sekarang? [Y/n] " go
+          if [[ ! "${go:-y}" =~ ^[Nn]$ ]]; then
+            exec /usr/local/bin/start-macos-userspace
+          fi
+          EOF
+          chmod 0755 "$PKG/usr/local/bin/setup-macos-userspace"
+
+          # Launcher: fullscreen Cage Wayland -> macOS userspace
+          cat > "$PKG/usr/local/bin/start-macos-userspace" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          XNU_DIR="/opt/xnu-userspaces"
+          if [ ! -d "$XNU_DIR/work/idroid-mac/root/System" ]; then
+            echo "============================================================"
+            echo " macOS userspace belum terpasang di $XNU_DIR/work/idroid-mac."
+            echo "============================================================"
+            read -r -p "Jalankan First-Boot Setup (download & pasang macOS) sekarang? [Y/n] " run_setup
+            if [[ ! "${run_setup:-y}" =~ ^[Nn]$ ]]; then
+              exec /usr/local/bin/setup-macos-userspace
+            fi
+            echo "Masuk ke CLI shell. Ketik 'setup-macos-userspace' kapan saja untuk instal."
+            exec /bin/bash -l
+          fi
+
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 0700 "$XDG_RUNTIME_DIR"
+          systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber.service 2>/dev/null || true
+
+          export WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}"
+          export IDROID_GPU_BACKEND="${IDROID_GPU_BACKEND:-nativemetal}"
+          export IDROID_FULLSCREEN=1
+          exec cage -s -- "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh"
+          EOF
+          chmod 0755 "$PKG/usr/local/bin/start-macos-userspace"
+
+          # Boot selector menu on tty1
+          cat > "$PKG/usr/local/bin/macos-boot-menu" <<'EOF'
+          #!/usr/bin/env bash
+          clear || true
+          echo "=========================================================="
+          echo "   Xiaomi Pad 6S Pro (sheng) — Minimal Linux / macOS"
+          echo "=========================================================="
+          echo "   [1] macOS 27 Userspace (NativeMetal + Cage)  [Default]"
+          echo "   [2] Linux CLI Shell (Debian Trixie ARM64)"
+          echo "   [3] First-Boot Setup / Install macOS"
+          echo "   [4] Reboot"
+          echo "=========================================================="
+          printf "Pilih [1/2/3/4] (otomatis masuk macOS dalam 5 detik): "
+
+          CHOICE=""
+          if read -r -t 5 -n 1 CHOICE; then
+            echo ""
+          else
+            echo ""
+            CHOICE="1"
+          fi
+
+          case "${CHOICE:-1}" in
+            2|c|C)
+              echo "Masuk ke Linux CLI Shell. Ketik 'start-macos-userspace' atau 'setup-macos-userspace' kapan saja."
+              exec /bin/bash -l
+              ;;
+            3|s|S)
+              exec /usr/local/bin/setup-macos-userspace
+              ;;
+            4|r|R)
+              sudo /sbin/reboot
+              ;;
+            *)
+              echo "Memulai macOS 27 Userspace (tanpa GNOME)..."
+              exec /usr/local/bin/start-macos-userspace
+              ;;
+          esac
+          EOF
+          chmod 0755 "$PKG/usr/local/bin/macos-boot-menu"
+
+          # Debian package metadata
+          cat > "$PKG/DEBIAN/control" <<EOF
+          Package: xnu-macos-runtime
+          Version: ${VER}
+          Section: misc
+          Priority: optional
+          Architecture: arm64
+          Maintainer: alghiffaryfa19
+          Depends: cage, seatd, python3, libdrm2, libgbm1, libegl1, libwayland-client0, libxkbcommon0, pipewire, wireplumber
+          Description: Native macOS 27 Userspace Runtime for Linux ARM64 (Adreno 740)
+           Prebuilt ikernel (Native 0x4147 ABI v2 + Zero-Copy DMA-BUF), fwprep,
+           xnu-wayland-display, NativeAdrenoMetal-mac.bundle, and Cage boot launcher.
+          EOF
+
+          cat > "$PKG/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          mkdir -p /opt/xnu-userspaces/work/idroid/session /opt/xnu-userspaces/work/idroid-mac
+          chmod -R a+rX /opt/xnu-userspaces
+          chmod 0777 /opt/xnu-userspaces/work /opt/xnu-userspaces/work/idroid /opt/xnu-userspaces/work/idroid/session /opt/xnu-userspaces/work/idroid-mac
+          EOF
+          chmod 0755 "$PKG/DEBIAN/postinst"
+
+          dpkg-deb --build --root-owner-group "$PKG" xnu-macos-runtime_arm64.deb
+          ls -lh xnu-macos-runtime_arm64.deb
+          dpkg-deb -I xnu-macos-runtime_arm64.deb
+
+      - name: Upload xnu-macos-runtime_arm64.deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu-macos-runtime-arm64-deb
+          path: xnu-macos-runtime_arm64.deb
+          retention-days: 14
+
+      - name: Publish to GitHub Release (runtime-latest)
+        if: ${{ inputs.publish_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: runtime-latest
+          name: "xnu-macos-runtime (Latest ARM64 .deb)"
+          body: |
+            Prebuilt ARM64 `.deb` containing:
+            - `ikernel` (Native `0x4147` ABI v2 + Zero-Copy GPU DMA-BUF)
+            - `fwprep` (`Mac*` cryptex fix)
+            - `xnu-wayland-display` (fullscreen Cage + floating Wayland)
+            - `NativeAdrenoMetal-mac.bundle` (`UniXNU/NativeMetal` `main` + 18 OneiOS V2 patches)
+            - `macos-boot-menu`, `start-macos-userspace`, `setup-macos-userspace`
+          files: xnu-macos-runtime_arm64.deb
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
