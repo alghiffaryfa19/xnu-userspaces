@@ -59,8 +59,8 @@ jobs:
 
           # Ensure fwprep install.go routes all Mac* models (e.g. Mac17,9) to macOS cryptex paths
           sed -i 's/\*device == "MacBookAir10,1"/strings.HasPrefix(*device, "Mac")/g' idroid-src/tools/fwprep/install.go || true
-          (cd idroid-src/tools/fwprep && GOTOOLCHAIN=auto go build -o "$OUT_BIN/fwprep" .)
-          chmod 0755 "$OUT_BIN/fwprep"
+          GOTOOLCHAIN=auto idroid-src/scripts/build-fwprep.sh host
+          install -m 0755 idroid-src/build/host/fwprep "$OUT_BIN/fwprep"
 
       - name: Build xnu-wayland-display
         run: |
