@@ -263,25 +263,10 @@ jobs:
           EOF
           chmod 0755 "$PKG/usr/local/bin/start-macos-userspace"
 
-          # Boot selector menu: wraps itself in Cage + foot (DRM KMS) so Xiaomi Pad 6S Pro panel + backlight ALWAYS turn on
+          # Boot selector menu directly on tty1 (fbcon works natively with physical keyboard; Cage only starts for macOS)
           cat > "$PKG/usr/local/bin/macos-boot-menu" <<'EOF'
           #!/usr/bin/env bash
           brightnessctl set 70% >/dev/null 2>&1 || true
-
-          # Outer tty1 wrapper: launch menu inside Cage + foot (DRM KMS) so screen lights up reliably on SM8550
-          if [ -z "${WAYLAND_DISPLAY:-}" ] && command -v cage >/dev/null 2>&1 && command -v foot >/dev/null 2>&1; then
-            export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-            mkdir -p "$XDG_RUNTIME_DIR" /opt/xnu-userspaces/work/idroid/session
-            chmod 0700 "$XDG_RUNTIME_DIR"
-            export WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}"
-            rm -f /tmp/.launch-macos-session
-            MACOS_BOOT_WRAPPER=1 cage -s -- foot -f "monospace:size=16" /usr/local/bin/macos-boot-menu >> /opt/xnu-userspaces/work/idroid/session/cage.log 2>&1 || true
-            if [ -f /tmp/.launch-macos-session ]; then
-              rm -f /tmp/.launch-macos-session
-              exec /usr/local/bin/start-macos-userspace
-            fi
-            exec /bin/bash -l
-          fi
 
           clear || true
           echo "=========================================================="
