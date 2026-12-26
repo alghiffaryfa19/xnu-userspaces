@@ -222,6 +222,8 @@ jobs:
           set -euo pipefail
 
           XNU_DIR="/opt/xnu-userspaces"
+          brightnessctl set 70% >/dev/null 2>&1 || true
+
           if [ ! -d "$XNU_DIR/work/idroid-mac/root/System" ]; then
             echo "============================================================"
             echo " macOS userspace belum terpasang di $XNU_DIR/work/idroid-mac."
@@ -232,6 +234,12 @@ jobs:
             fi
             echo "Masuk ke CLI shell. Ketik 'setup-macos-userspace' kapan saja untuk instal."
             exec /bin/bash -l
+          fi
+
+          # If called from inside foot/Cage boot menu, signal outer tty1 wrapper to switch Cage to macOS
+          if [ -n "${WAYLAND_DISPLAY:-}" ] && [ "${MACOS_BOOT_WRAPPER:-0}" = "1" ]; then
+            touch /tmp/.launch-macos-session
+            exit 0
           fi
 
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -255,9 +263,26 @@ jobs:
           EOF
           chmod 0755 "$PKG/usr/local/bin/start-macos-userspace"
 
-          # Boot selector menu on tty1
+          # Boot selector menu: wraps itself in Cage + foot (DRM KMS) so Xiaomi Pad 6S Pro panel + backlight ALWAYS turn on
           cat > "$PKG/usr/local/bin/macos-boot-menu" <<'EOF'
           #!/usr/bin/env bash
+          brightnessctl set 70% >/dev/null 2>&1 || true
+
+          # Outer tty1 wrapper: launch menu inside Cage + foot (DRM KMS) so screen lights up reliably on SM8550
+          if [ -z "${WAYLAND_DISPLAY:-}" ] && command -v cage >/dev/null 2>&1 && command -v foot >/dev/null 2>&1; then
+            export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+            mkdir -p "$XDG_RUNTIME_DIR" /opt/xnu-userspaces/work/idroid/session
+            chmod 0700 "$XDG_RUNTIME_DIR"
+            export WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}"
+            rm -f /tmp/.launch-macos-session
+            MACOS_BOOT_WRAPPER=1 cage -s -- foot -f "monospace:size=16" /usr/local/bin/macos-boot-menu >> /opt/xnu-userspaces/work/idroid/session/cage.log 2>&1 || true
+            if [ -f /tmp/.launch-macos-session ]; then
+              rm -f /tmp/.launch-macos-session
+              exec /usr/local/bin/start-macos-userspace
+            fi
+            exec /bin/bash -l
+          fi
+
           clear || true
           echo "=========================================================="
           echo "   Xiaomi Pad 6S Pro (sheng) — Minimal Linux / macOS"
@@ -319,7 +344,7 @@ jobs:
           Priority: optional
           Architecture: arm64
           Maintainer: alghiffaryfa19
-          Depends: cage, seatd, python3, libdrm2, libgbm1, libegl1, libwayland-client0, libxkbcommon0, pipewire, wireplumber
+          Depends: cage, foot, seatd, python3, libdrm2, libgbm1, libegl1, libwayland-client0, libxkbcommon0, pipewire, wireplumber, brightnessctl
           Description: Native macOS 27 Userspace Runtime for Linux ARM64 (Adreno 740)
            Prebuilt ikernel (Native 0x4147 ABI v2 + Zero-Copy DMA-BUF), fwprep,
            xnu-wayland-display, NativeAdrenoMetal-mac.bundle, and Cage boot launcher.
