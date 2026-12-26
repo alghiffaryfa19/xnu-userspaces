@@ -13,9 +13,9 @@ on:
           - UniXNU/NativeMetal
           - zus12873/NativeMetal
       nativemetal_ref:
-        description: "Git ref/branch (main for UniXNU, huanmeng/main for zus12873)"
+        description: "Git ref/branch (fuxi/ycbcr-csc-turnip or main for UniXNU)"
         required: false
-        default: "main"
+        default: "fuxi/ycbcr-csc-turnip"
       macos_min_version:
         description: "Minimum macOS deployment target"
         required: false
@@ -44,11 +44,11 @@ jobs:
           "$PWD/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging
           "$PWD/mesa-venv/bin/meson" --version
 
-      - name: Checkout NativeMetal (${{ inputs.repository || 'UniXNU/NativeMetal' }} @ ${{ inputs.nativemetal_ref || 'main' }})
+      - name: Checkout NativeMetal (${{ inputs.repository || 'UniXNU/NativeMetal' }} @ ${{ inputs.nativemetal_ref || 'fuxi/ycbcr-csc-turnip' }})
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository || 'UniXNU/NativeMetal' }}
-          ref: ${{ inputs.nativemetal_ref || 'main' }}
+          ref: ${{ inputs.nativemetal_ref || 'fuxi/ycbcr-csc-turnip' }}
           path: nativemetal
 
       - name: Apply OneiOS NativeMetal V2 patches and 7.3 GiB / A740 tuning (Native 0x4147 ABI v2)

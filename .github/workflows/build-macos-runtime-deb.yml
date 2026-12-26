@@ -43,13 +43,13 @@ jobs:
           go-version: '1.26.x'
           check-latest: true
 
-      - name: Build ikernel (tiann/iDroid @ 941ea1d + Native 0x4147 ABI v2 patch) and fwprep
+      - name: Build ikernel (tiann/iDroid @ 1a7bdad + Native 0x4147 ABI v2 patch) and fwprep
         run: |
           OUT_BIN="$PWD/out-linux/bin"
           mkdir -p "$OUT_BIN" idroid-src
           git -C idroid-src init -q
           git -C idroid-src remote add origin https://github.com/tiann/iDroid.git
-          git -C idroid-src fetch --depth 1 origin 941ea1d4c49580e6adbac595aa1f4024939dc6e5
+          git -C idroid-src fetch --depth 1 origin 1a7bdada05131e92e64c99215f5cbeb6381c6528
           git -C idroid-src checkout -q FETCH_HEAD
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0003-ikernel-nativemetal-direct-msm.patch"
 
@@ -118,6 +118,7 @@ jobs:
           # Runtime scripts
           install -m 0755 track2-idroid-linux/run-wayland.sh "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
           install -m 0755 track2-idroid-linux/run-macos-wayland.sh "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
+          install -m 0755 track2-idroid-linux/download-macos.py "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
           install -m 0755 track2-idroid-linux/host-bridge.py "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
           install -m 0755 track2-idroid-linux/audio-player.py "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
 
@@ -128,7 +129,9 @@ jobs:
 
           XNU_DIR="/opt/xnu-userspaces"
           MAC_ROOT="$XNU_DIR/work/idroid-mac/root"
+          FW_DIR="$XNU_DIR/work/idroid-mac/firmware"
           FWPREP="$XNU_DIR/work/runtime/bin/fwprep"
+          IKERNEL="$XNU_DIR/work/runtime/bin/ikernel"
           LOG_DIR="$XNU_DIR/work/idroid/session"
           mkdir -p "$LOG_DIR"
           SETUP_LOG="$LOG_DIR/setup.log"
@@ -164,15 +167,9 @@ jobs:
 
           if [ ! -d "$MAC_ROOT/System" ]; then
             echo "[3/4] Download & ekstrak macOS 27.2.1 (Mac17,9)..."
-            echo "Masukkan URL/path IPSW macOS (kosongkan untuk download otomatis via fwprep):"
-            read -r -p "IPSW URL/Path [auto]: " IPSW_SRC
-            if [ -n "${IPSW_SRC:-}" ]; then
-              "$FWPREP" install -device Mac17,9 -root "$MAC_ROOT" -ipsw "$IPSW_SRC"
-            else
-              "$FWPREP" install -device Mac17,9 -root "$MAC_ROOT"
-            fi
-            "$FWPREP" cache -root "$MAC_ROOT"
-            "$FWPREP" data -root "$MAC_ROOT"
+            mkdir -p "$FW_DIR"
+            python3 "$XNU_DIR/track2-idroid-linux/download-macos.py" "$FW_DIR"
+            "$FWPREP" install -firmware "$FW_DIR" -root "$MAC_ROOT" -ikernel "$IKERNEL" -device MacBookAir10,1
 
             # Enable macOS 27 MenuBarAgent + Spotlight Apps launcher + pin Apps in Dock
             python3 - "$MAC_ROOT" <<'PY'

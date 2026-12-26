@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 2bc2c29..74417b2 100644
+index 6d7f8dd..5e1e056 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -53,6 +53,7 @@ add_executable(ikernel
+@@ -55,6 +55,7 @@ add_executable(ikernel
    kernel/iosurface.cpp
    kernel/scaler.cpp
    kernel/gpu.cpp
@@ -11,7 +11,7 @@ index 2bc2c29..74417b2 100644
    kernel/sandbox.cpp
    kernel/sem.cpp
 diff --git a/kernel/gpu.cpp b/kernel/gpu.cpp
-index 9f930bc..0a3ec8b 100644
+index 61100c2..1d4e7a1 100644
 --- a/kernel/gpu.cpp
 +++ b/kernel/gpu.cpp
 @@ -1,6 +1,7 @@
@@ -72,7 +72,7 @@ index 9f930bc..0a3ec8b 100644
    if (!g_present) return kIOReturnUnsupported;
  
 diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
-index 45e2b1d..afc3344 100644
+index 1df18e7..144c4cf 100644
 --- a/kernel/hostlink.cpp
 +++ b/kernel/hostlink.cpp
 @@ -31,11 +31,14 @@
@@ -90,7 +90,7 @@ index 45e2b1d..afc3344 100644
  #include "sensors.h"
  #include "log.h"
  #include "panel_reader.h"
-@@ -72,6 +75,9 @@ bool peer_is_self(int fd) {
+@@ -74,6 +77,9 @@ bool peer_is_self(int fd) {
  int listen_unix(const char* path, const char* name, int backlog = 1);
  
  constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
@@ -100,7 +100,7 @@ index 45e2b1d..afc3344 100644
  constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
  constexpr uint32_t kCursorImageMagic = 0x42434449;  // 'IDCB'
  constexpr uint32_t kCursorPosMagic = 0x50434449;  // 'IDCP'
-@@ -173,11 +179,14 @@ float g_color_matrix[9] = {};  // under g_lock
+@@ -175,12 +181,15 @@ float g_color_matrix[9] = {};  // under g_lock
  // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
  struct PanelClient {
    int fd;
@@ -110,12 +110,13 @@ index 45e2b1d..afc3344 100644
    bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
    bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
    bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
+   bool counted_visible = false;  // persistent display panel registered via IDCU/IDCO (under g_lock)
 +  bool zero_copy = false;  // send 'IDSH' IOSurface shm metadata instead of 'IDFB' RGBA pixels
 +  bool dmabuf = false;     // send 'IDDB' GPU DMA-BUF fd via SCM_RIGHTS when available
  };
  std::atomic<InputSink> g_sink{nullptr};
  std::atomic<bool> g_started{false};
-@@ -194,6 +203,30 @@ bool write_all(int fd, const void* p, size_t n) {
+@@ -199,6 +208,30 @@ bool write_all(int fd, const void* p, size_t n) {
    return true;
  }
  
@@ -146,9 +147,9 @@ index 45e2b1d..afc3344 100644
  uint64_t now_us();
  
  // Reads the client's input until it closes the connection.
-@@ -367,6 +400,13 @@ void* touch_main(void* arg) {
-       pthread_cond_broadcast(&g_cond);
-       pthread_mutex_unlock(&g_lock);
+@@ -391,6 +424,13 @@ void* touch_main(void* arg) {
+                          reinterpret_cast<const char*>(pkt));
+       skipped = true;
        continue;
 +    } else if (magic == kZeroCopyMagic) {
 +      pthread_mutex_lock(&g_lock);
@@ -160,7 +161,7 @@ index 45e2b1d..afc3344 100644
      } else {
        break;
      }
-@@ -478,6 +518,11 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
+@@ -568,6 +608,11 @@ void panel_client_leave() {
  void* serve_client(void* arg) {
    PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
    const int fd = client.fd;
@@ -172,7 +173,7 @@ index 45e2b1d..afc3344 100644
    pthread_mutex_lock(&g_lock);
    uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
    uint32_t seen_host = g_host_changes;
-@@ -511,6 +556,9 @@ void* serve_client(void* arg) {
+@@ -601,6 +646,9 @@ void* serve_client(void* arg) {
    uint32_t sent_cursor_img = 0;
    uint32_t sent_cursor_pos = 0;
    uint32_t sent_color = 0;
@@ -182,7 +183,7 @@ index 45e2b1d..afc3344 100644
    auto sensor_changed = [&]() {
      for (int s = 1; s <= kSensors; ++s)
        if (sent_sensor_us[s] != desired_sensor_us(s)) return s;
-@@ -657,6 +705,57 @@ void* serve_client(void* arg) {
+@@ -747,6 +795,57 @@ void* serve_client(void* arg) {
        continue;
      }
      pacer.note_scan(now_us(), scan_cap_fps);
@@ -241,10 +242,10 @@ index 45e2b1d..afc3344 100644
      uint64_t hash = scan(&out, &w, &h);
      if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
 diff --git a/kernel/hostlink.h b/kernel/hostlink.h
-index 2ca3338..2e9d22b 100644
+index 91223b5..7594b40 100644
 --- a/kernel/hostlink.h
 +++ b/kernel/hostlink.h
-@@ -276,6 +276,8 @@ struct Picture {
+@@ -285,6 +285,8 @@ struct Picture {
    uint32_t width, height;
    uint64_t bytes_per_row;
    bool rgba16f;
@@ -254,7 +255,7 @@ index 2ca3338..2e9d22b 100644
  inline constexpr int kMaxFps = 60;
  // Nominal-deadline scanout pacer: advances `next_scan_us` by the full refresh period while
 diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
-index d260382..8984c2a 100644
+index b7cacf2..7f2ce4d 100644
 --- a/kernel/iokit.cpp
 +++ b/kernel/iokit.cpp
 @@ -44,6 +44,7 @@
@@ -265,7 +266,7 @@ index d260382..8984c2a 100644
  #include "home_cores.h"
  #include "hostlink.h"
  #include "iokit_package.h"
-@@ -826,18 +827,33 @@ void add_virtual_services() {
+@@ -885,18 +886,33 @@ void add_virtual_services() {
      gpu_parent = static_cast<int>(g_nodes.size() - 1);
    }
    Node n;
@@ -311,7 +312,7 @@ index d260382..8984c2a 100644
    n.id = ++top;
    n.planes = 1;
    n.props.t = Value::kDict;
-@@ -2717,7 +2733,7 @@ bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* p
+@@ -2948,7 +2964,7 @@ bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* p
      iosurface::unhold(surface_id);
      return false;
    }
@@ -320,7 +321,7 @@ index d260382..8984c2a 100644
    return true;
  }
  
-@@ -5828,6 +5844,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+@@ -6540,6 +6556,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
        Connection& c = *conn;
        const Node& n = g_nodes[c.node];
        uint32_t mtype = rd.u32();
@@ -338,7 +339,7 @@ index d260382..8984c2a 100644
        if (c.type == kHidFastPathClientType) {
          if (mtype != 0) { out.ret = kIOReturnUnsupported; return true; }
          if (!c.fast_path) {
-@@ -5926,9 +5953,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+@@ -6638,9 +6665,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
        out.u64(kHidQueueBytes);
        return true;
      }
@@ -360,10 +361,10 @@ index d260382..8984c2a 100644
        if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
          std::lock_guard<std::mutex> hold(g_hid_lock);
 diff --git a/kernel/iosurface.cpp b/kernel/iosurface.cpp
-index 1c47690..04bf172 100644
+index e0fce22..e21abab 100644
 --- a/kernel/iosurface.cpp
 +++ b/kernel/iosurface.cpp
-@@ -1763,4 +1763,34 @@ void cpu_writes(uint32_t id) {
+@@ -1851,4 +1851,34 @@ void cpu_writes(uint32_t id) {
    word(l, kStSeed)->fetch_add(1);
  }
  
@@ -399,10 +400,10 @@ index 1c47690..04bf172 100644
 +
  }  // namespace idroid::iosurface
 diff --git a/kernel/iosurface.h b/kernel/iosurface.h
-index f26e4c4..d2c43aa 100644
+index cd93a3f..3209a34 100644
 --- a/kernel/iosurface.h
 +++ b/kernel/iosurface.h
-@@ -93,4 +93,10 @@ void cpu_reads(uint32_t id);
+@@ -101,4 +101,10 @@ void cpu_reads(uint32_t id);
  // writer's unlock.
  void cpu_writes(uint32_t id);
  
@@ -414,18 +415,18 @@ index f26e4c4..d2c43aa 100644
 +
  }  // namespace idroid::iosurface
 diff --git a/kernel/main.cpp b/kernel/main.cpp
-index fbafefa..3b23b30 100644
+index 8ed2e97..6fa4d78 100644
 --- a/kernel/main.cpp
 +++ b/kernel/main.cpp
-@@ -27,6 +27,7 @@
- #include "fileport.h"
+@@ -29,6 +29,7 @@
+ #include "fsevents.h"
  #include "sensors.h"
  #include "gpu.h"
 +#include "msm_gpu.h"
  #include "home_cores.h"
  #include "hostlink.h"
  #include "identity.h"
-@@ -114,6 +115,7 @@ int main(int argc, char** argv) {
+@@ -117,6 +118,7 @@ int main(int argc, char** argv) {
    const char* display = nullptr;
    const char* gpu_record = nullptr;
    const char* gpu_host = nullptr;
@@ -433,7 +434,7 @@ index fbafefa..3b23b30 100644
    const char* scratch = nullptr;
    const char* fold_volume = nullptr;
    const char* battery_socket = nullptr;
-@@ -235,6 +237,7 @@ int main(int argc, char** argv) {
+@@ -238,6 +240,7 @@ int main(int argc, char** argv) {
      else if (!strcmp(argv[i], "--no-frame-pace")) iokit::g_frame_pace = false;
      else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
      else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
@@ -441,7 +442,7 @@ index fbafefa..3b23b30 100644
      else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
      else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
      else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
-@@ -392,7 +395,9 @@ int main(int argc, char** argv) {
+@@ -398,7 +401,9 @@ int main(int argc, char** argv) {
    iosurface::init();
    iokit::init_input();
    // A GPU device recorded on a host: the accelerator Metal finds answers for it.
@@ -454,16 +455,17 @@ index fbafefa..3b23b30 100644
    vm::reserve_all();
 diff --git a/kernel/msm_gpu.cpp b/kernel/msm_gpu.cpp
 new file mode 100644
-index 0000000..9e6a4ca
+index 0000000..6d06082
 --- /dev/null
 +++ b/kernel/msm_gpu.cpp
-@@ -0,0 +1,1375 @@
+@@ -0,0 +1,1374 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Direct Linux drm/msm (/dev/dri/renderD128) backend for NativeAdrenoMetal.bundle.
 +// Answers NativeAdrenoMetal's IOKit DROIDVM_VIRTGPU_* tunnel (open type 0x4149)
 +// directly via native Linux drm/msm ioctls and zero-copy GEM mmap.
 +
 +#include "msm_gpu.h"
++#include "gpu.h"
 +
 +#include <drm/drm.h>
 +#include <drm/msm_drm.h>
@@ -1045,31 +1047,29 @@ index 0000000..9e6a4ca
 +    if (b.user_address && b.shadow_ptr) {
 +      is_display_fb = (b.surface_id != 0) && (g_display_surfaces.count(b.surface_id) != 0);
 +      const bool in_access = !complete || access_read.count(h) || access_write.count(h);
-+      if (complete && !in_access && !is_display_fb) {
-+        // Untouched imported IOSurface in a complete manifest — skip upload/writeback/pin!
-+        continue;
-+      }
-+      if (!is_display_fb && (!complete || access_read.count(h) || !access_write.count(h))) {
-+        bool need_upload = true;
-+        uint32_t cur_seed = 0;
-+        if (b.surface_id && b.seed_valid && iosurface::read_seed(b.surface_id, &cur_seed)) {
-+          if (cur_seed == b.last_seed) {
-+            need_upload = false;
-+          } else {
-+            b.last_seed = cur_seed;
++      if (in_access || is_display_fb) {
++        if (!is_display_fb && (!complete || access_read.count(h) || !access_write.count(h))) {
++          bool need_upload = true;
++          uint32_t cur_seed = 0;
++          if (b.surface_id && b.seed_valid && iosurface::read_seed(b.surface_id, &cur_seed)) {
++            if (cur_seed == b.last_seed) {
++              need_upload = false;
++            } else {
++              b.last_seed = cur_seed;
++            }
++          }
++          if (need_upload) {
++            if (!safe_copy_from_guest(b.shadow_ptr, b.user_address, b.size)) {
++              retire_user_bo(b);
++            }
 +          }
 +        }
-+        if (need_upload) {
-+          if (!safe_copy_from_guest(b.shadow_ptr, b.user_address, b.size)) {
-+            retire_user_bo(b);
-+          }
++        if (is_display_fb) {
++          b.gpu_dirty = true;
++        } else if (b.user_address && !(is_compositor && b.surface_id != 0) &&
++                   (!complete || access_write.count(h))) {
++          writebacks.push_back(h);
 +        }
-+      }
-+      if (is_display_fb) {
-+        b.gpu_dirty = true;
-+      } else if (b.user_address && !(is_compositor && b.surface_id != 0) &&
-+                 (!complete || access_write.count(h))) {
-+        writebacks.push_back(h);
 +      }
 +    }
 +    add_bo(h, is_display_fb);
@@ -1182,7 +1182,7 @@ index 0000000..9e6a4ca
 +      if (plen < 16 || struct_out_max < 8) return kIOReturnBadArgument;
 +      const uint64_t bytes = rd_u64(payload + 0);
 +      uint32_t h = 0;
-+      int32_t r = create_gem_bo_locked(bytes, MSM_BO_CACHED_COHERENT, 0, 0, &h);
++      int32_t r = create_gem_bo_locked(bytes, 0, MSM_BO_CACHED_COHERENT, 0, &h);
 +      if (r != 0) return r;
 +      struct_out.assign(8, 0);
 +      wr_u64(struct_out.data(), h);
@@ -1193,7 +1193,7 @@ index 0000000..9e6a4ca
 +      const uint64_t addr = rd_u64(payload + 0);
 +      const uint64_t bytes = rd_u64(payload + 8);
 +      uint32_t h = 0;
-+      int32_t r = create_gem_bo_locked(bytes, MSM_BO_CACHED_COHERENT, 0, addr, &h);
++      int32_t r = create_gem_bo_locked(bytes, 0, MSM_BO_CACHED_COHERENT, addr, &h);
 +      if (r != 0) return r;
 +      struct_out.assign(8, 0);
 +      wr_u64(struct_out.data(), h);
@@ -1480,7 +1480,7 @@ index 0000000..9e6a4ca
 +bool enabled() { return g_enabled; }
 +
 +int32_t open(uint32_t type) {
-+  if (!g_enabled) return kIOReturnUnsupported;
++  if (!g_enabled || gpu::kept_from_here()) return kIOReturnUnsupported;
 +  if (type == kNativeAdrenoOpenType || type == kOpenType) {
 +    std::unique_lock<std::mutex> hold(g_lock);
 +    g_opens++;
@@ -1883,10 +1883,10 @@ index 0000000..3461656
 +
 +}  // namespace idroid::msm_gpu
 diff --git a/kernel/proc.cpp b/kernel/proc.cpp
-index b60df29..7686358 100644
+index 6b8741c..293b7ac 100644
 --- a/kernel/proc.cpp
 +++ b/kernel/proc.cpp
-@@ -1953,6 +1953,9 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
+@@ -2079,6 +2079,9 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
  int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                  int early_appex) {
    if (total_kb <= 0) return 0;
