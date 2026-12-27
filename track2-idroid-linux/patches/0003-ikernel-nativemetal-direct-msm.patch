@@ -458,7 +458,7 @@ new file mode 100644
 index 0000000..6d06082
 --- /dev/null
 +++ b/kernel/msm_gpu.cpp
-@@ -0,0 +1,1374 @@
+@@ -0,0 +1,1378 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Direct Linux drm/msm (/dev/dri/renderD128) backend for NativeAdrenoMetal.bundle.
 +// Answers NativeAdrenoMetal's IOKit DROIDVM_VIRTGPU_* tunnel (open type 0x4149)
@@ -1047,17 +1047,21 @@ index 0000000..6d06082
 +    if (b.user_address && b.shadow_ptr) {
 +      is_display_fb = (b.surface_id != 0) && (g_display_surfaces.count(b.surface_id) != 0);
 +      const bool in_access = !complete || access_read.count(h) || access_write.count(h);
-+      if (in_access || is_display_fb) {
-+        if (!is_display_fb && (!complete || access_read.count(h) || !access_write.count(h))) {
-+          bool need_upload = true;
-+          uint32_t cur_seed = 0;
-+          if (b.surface_id && b.seed_valid && iosurface::read_seed(b.surface_id, &cur_seed)) {
-+            if (cur_seed == b.last_seed) {
-+              need_upload = false;
-+            } else {
-+              b.last_seed = cur_seed;
-+            }
++      bool seed_checked = false;
++      bool seed_dirty = false;
++      if (!is_display_fb && b.surface_id && b.seed_valid) {
++        uint32_t cur_seed = 0;
++        if (iosurface::read_seed(b.surface_id, &cur_seed)) {
++          seed_checked = true;
++          if (cur_seed != b.last_seed) {
++            seed_dirty = true;
++            b.last_seed = cur_seed;
 +          }
++        }
++      }
++      if (in_access || seed_dirty || is_display_fb) {
++        if (!is_display_fb && (seed_dirty || !complete || access_read.count(h) || !access_write.count(h))) {
++          bool need_upload = seed_checked ? seed_dirty : true;
 +          if (need_upload) {
 +            if (!safe_copy_from_guest(b.shadow_ptr, b.user_address, b.size)) {
 +              retire_user_bo(b);
