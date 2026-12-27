@@ -51,6 +51,8 @@ const DRM_IOCTL_BASE: u8 = b'd';
 const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
 const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
+const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+const DRM_FORMAT_MOD_QCOM_COMPRESSED: u64 = (0x05u64 << 56) | 1u64;
 const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 
 #[repr(C)]
@@ -911,6 +913,7 @@ pub fn run_direct_drm(
     }
 
     // 4. Zero-copy DMA-BUF present loop directly onto hardware DPU plane + hardware cursor plane
+    let want_ubwc = std::env::var("IDROID_DRM_UBWC").map(|v| v == "1").unwrap_or(false);
     let mut fb_cache: HashMap<u32, CachedFb> = HashMap::new();
     let mut cursor_fb: Option<CursorDumbFb> = None;
     let mut cursor_plane_ok = cursor_plane != 0;
@@ -1022,14 +1025,27 @@ pub fn run_direct_drm(
                             width: df.width,
                             height: df.height,
                             pixel_format: DRM_FORMAT_XRGB8888,
+                            flags: if want_ubwc { DRM_MODE_FB_MODIFIERS } else { 0 },
                             handles: [ph.handle, 0, 0, 0],
                             pitches: [df.stride, 0, 0, 0],
                             offsets: [df.offset, 0, 0, 0],
-                            ..Default::default()
+                            modifier: if want_ubwc {
+                                [DRM_FORMAT_MOD_QCOM_COMPRESSED, 0, 0, 0]
+                            } else {
+                                [0; 4]
+                            },
                         };
-                        if let Err(e) = unsafe {
+                        let mut add_res = unsafe {
                             drm_ioctl(fd, iowr::<DrmModeFbCmd2>(DRM_IOCTL_BASE, 0xB8), &mut cmd)
-                        } {
+                        };
+                        if add_res.is_err() && want_ubwc {
+                            cmd.flags = 0;
+                            cmd.modifier = [0; 4];
+                            add_res = unsafe {
+                                drm_ioctl(fd, iowr::<DrmModeFbCmd2>(DRM_IOCTL_BASE, 0xB8), &mut cmd)
+                            };
+                        }
+                        if let Err(e) = add_res {
                             eprintln!("xnu-wayland-display(direct-drm): ADDFB2 failed: {e}");
                             continue;
                         }
