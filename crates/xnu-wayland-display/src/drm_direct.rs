@@ -1022,6 +1022,7 @@ pub fn run_direct_drm(
                             continue;
                         }
                         let mut cmd = DrmModeFbCmd2 {
+                            fb_id: 0,
                             width: df.width,
                             height: df.height,
                             pixel_format: DRM_FORMAT_XRGB8888,
