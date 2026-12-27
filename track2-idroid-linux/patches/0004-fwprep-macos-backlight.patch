@@ -1,0 +1,23 @@
+From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
+Subject: [PATCH] fwprep: attach AppleARMBacklight on Mac models for brightness slider
+
+MacBookAir10,1 DeviceTree has a backlight node without iPad's
+milliAmps2DACTablePart1 property, so CoreBrightness ignored display
+brightness slider changes. Attach backlightService for Mac* models too.
+---
+ tools/fwprep/registry.go | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/fwprep/registry.go b/tools/fwprep/registry.go
+index 1111111..2222222 100644
+--- a/tools/fwprep/registry.go
++++ b/tools/fwprep/registry.go
+@@ -670,7 +670,7 @@ func buildRegistry(dt *dtNode, deviceFills map[string][]byte) *regNode {
+ 		clampBacklightEDRHeadroom(&node.props)
+ 		// On the OLED phone the same interface is a virtual control, not a claim
+ 		// about the physical panel. Without it CoreBrightness ignores slider changes.
+-		if lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") {
++		if lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") || strings.HasPrefix(cstr(m), "Mac") {
+ 			node.children = append(node.children, backlightService(node, id))
+ 		}
+ 	}

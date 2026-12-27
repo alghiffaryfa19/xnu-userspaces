@@ -69,6 +69,7 @@ jobs:
           git -C idroid-src fetch --depth 1 origin 1a7bdada05131e92e64c99215f5cbeb6381c6528
           git -C idroid-src checkout -q FETCH_HEAD
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0003-ikernel-nativemetal-direct-msm.patch"
+          git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0004-fwprep-macos-backlight.patch"
 
           cmake -S idroid-src -B build-ikernel -DCMAKE_BUILD_TYPE=Release
           cmake --build build-ikernel --target ikernel -j"$(nproc)"

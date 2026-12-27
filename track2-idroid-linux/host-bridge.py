@@ -554,8 +554,20 @@ def notify_loop(guest_root: str):
 
 
 def set_linux_brightness(pct: int):
-    pct = max(1, min(100, int(pct)))
-    # Try GNOME Settings Daemon D-Bus first (works without root on Wayland/GNOME)
+    pct = max(0, min(100, int(pct)))
+    # Try brightnessctl first (works directly without root on Xiaomi Pad 6S Pro / video group)
+    try:
+        r = subprocess.run(
+            ["brightnessctl", "-q", "set", f"{pct}%"],
+            capture_output=True,
+            timeout=3,
+        )
+        if r.returncode == 0:
+            print(f"host-bridge: brightness -> {pct}% (brightnessctl)", flush=True)
+            return
+    except OSError:
+        pass
+    # Try GNOME Settings Daemon D-Bus (works without root on Wayland/GNOME)
     r = subprocess.run(
         [
             "gdbus", "call", "--session",
@@ -563,7 +575,7 @@ def set_linux_brightness(pct: int):
             "--object-path", "/org/gnome/SettingsDaemon/Power",
             "--method", "org.freedesktop.DBus.Properties.Set",
             "org.gnome.SettingsDaemon.Power.Screen", "Brightness",
-            f"<int32 {pct}>",
+            f"<int32 {max(1, pct)}>",
         ],
         capture_output=True,
         timeout=5,

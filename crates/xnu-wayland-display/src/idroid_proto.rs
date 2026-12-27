@@ -247,6 +247,18 @@ pub fn connect_idroid(
     let frame_bg = Arc::clone(&frame);
     let writer_bg = Arc::clone(&writer);
     std::thread::spawn(move || {
+        let (bright_tx, bright_rx) = std::sync::mpsc::channel::<u32>();
+        std::thread::spawn(move || {
+            while let Ok(mut pct) = bright_rx.recv() {
+                while let Ok(newer) = bright_rx.try_recv() {
+                    pct = newer;
+                }
+                let _ = std::process::Command::new("brightnessctl")
+                    .args(["-q", "set", &format!("{pct}%")])
+                    .status();
+            }
+        });
+        let mut last_brightness_pct: Option<u32> = None;
         let mut rgba = Vec::<u8>::new();
         loop {
             let mut stream = if let Some(upath) = addr.strip_prefix("unix:") {
@@ -400,7 +412,19 @@ pub fn connect_idroid(
                         });
                     }
                     MAGIC_IDPW => {
-                        eprintln!("xnu-wayland-display: iDroid panel power={a} hz={b}");
+                        if c > 0 {
+                            let slider = (c - 1).min(65536) as u64;
+                            let pct = ((slider * 100 + 32768) / 65536).clamp(1, 100) as u32;
+                            if last_brightness_pct != Some(pct) {
+                                last_brightness_pct = Some(pct);
+                                let _ = bright_tx.send(pct);
+                                eprintln!(
+                                    "xnu-wayland-display: iDroid panel power={a} hz={b} brightness={pct}%"
+                                );
+                            }
+                        } else {
+                            eprintln!("xnu-wayland-display: iDroid panel power={a} hz={b}");
+                        }
                     }
                     MAGIC_IDSR => {
                         // Upstream iDroid sensor rate notification (16 bytes total), safe to ignore.
