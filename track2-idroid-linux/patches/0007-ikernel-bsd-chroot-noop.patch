@@ -1,0 +1,22 @@
+From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
+Subject: [PATCH] bsd: stub B_chroot as no-op success so macOS sshd-session works
+
+macOS OpenSSH 9.8+ sshd-session calls chroot("/var/empty") during
+privilege separation [preauth], which previously failed with ENOSYS.
+Returning 0 lets native macOS sshd accept connections cleanly.
+---
+ kernel/bsd.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/kernel/bsd.cpp b/kernel/bsd.cpp
+index 1111111..2222222 100644
+--- a/kernel/bsd.cpp
++++ b/kernel/bsd.cpp
+@@ -5170,6 +5170,7 @@ Sys call(const Context& c, int n, const uint64_t a[6]) {
+       return Sys::ok(len);
+     }
+     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
++    case B_chroot: return Sys::ok(0);
+     case B_proc_info: return proc_info(c, a);
+     case B_proc_info_extended_id: return proc_info_extended_id(c, a);
+     default: {
