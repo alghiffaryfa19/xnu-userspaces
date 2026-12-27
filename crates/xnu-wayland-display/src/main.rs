@@ -298,7 +298,7 @@ fn main() {
         let sock = socket_path.expect("--socket is required with --proto oneios");
         Box::new(OneIosSource::connect(&sock, width, height, hz).expect("failed to connect to display.sock"))
     } else if proto.as_deref() == Some("idroid") {
-        let (src, sink) = idroid_proto::connect_idroid(idroid_addr, width, height, log_input);
+        let (src, sink) = idroid_proto::connect_idroid(idroid_addr, width, height, log_input, direct_drm);
         idroid_input_sink = Some(sink);
         Box::new(src)
     } else {

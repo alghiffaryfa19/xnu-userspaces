@@ -11,7 +11,7 @@
 //!   'IDKY' (0x594b4449), usage_page, usage, down, 0.
 
 use crate::input_proto::{InputEvent, InputKind};
-use crate::wayland_app::{DirectFrame, FrameSource, InputSink};
+use crate::wayland_app::{CursorUpdate, DirectFrame, FrameSource, InputSink};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -31,6 +31,9 @@ const MAGIC_IDZC: u32 = 0x435a_4449; // 'IDZC'
 const MAGIC_IDSH: u32 = 0x4853_4449; // 'IDSH'
 const MAGIC_IDDB: u32 = 0x4244_4449; // 'IDDB' (DMA-BUF)
 const MAGIC_IDSR: u32 = 0x5253_4449; // 'IDSR' (sensor rate, 16-byte header)
+const MAGIC_IDCU: u32 = 0x5543_4449; // 'IDCU' (client -> server: hardware cursor opt-in)
+const MAGIC_IDCB: u32 = 0x4243_4449; // 'IDCB' (server -> client: cursor RGBA bitmap)
+const MAGIC_IDCP: u32 = 0x5043_4449; // 'IDCP' (server -> client: cursor pos/size/visible)
 
 enum PanelStream {
     Tcp(TcpStream),
@@ -129,6 +132,18 @@ struct SharedFrame {
     bgra: Vec<u8>,
     direct: Option<DirectMeta>,
     pending_dmabuf_fds: HashMap<u32, OwnedFd>,
+    cursor_dirty_seq: u32,
+    cursor_img_seq: u32,
+    cursor_img_w: u32,
+    cursor_img_h: u32,
+    cursor_rgba: Option<Vec<u8>>,
+    cursor_x: i32,
+    cursor_y: i32,
+    cursor_w: u32,
+    cursor_h: u32,
+    cursor_panel_w: u32,
+    cursor_panel_h: u32,
+    cursor_visible: bool,
 }
 
 pub struct IdroidSource {
@@ -136,6 +151,8 @@ pub struct IdroidSource {
     frame_cvar: Arc<Condvar>,
     last_seq: u32,
     last_direct_seq: u32,
+    last_cursor_dirty_seq: u32,
+    last_cursor_img_seq: u32,
 }
 
 fn monotonic_ns() -> u64 {
@@ -241,6 +258,7 @@ pub fn connect_idroid(
     panel_w: u32,
     panel_h: u32,
     log_input: bool,
+    want_cursor: bool,
 ) -> (IdroidSource, InputSink) {
     let frame = Arc::new(Mutex::new(SharedFrame::default()));
     let frame_cvar = Arc::new(Condvar::new());
@@ -293,6 +311,12 @@ pub fn connect_idroid(
                 zc[8..12].copy_from_slice(&1u32.to_le_bytes());
             }
             let _ = stream.write_all(&zc);
+            if want_cursor {
+                let mut cu = [0u8; 20];
+                cu[0..4].copy_from_slice(&MAGIC_IDCU.to_le_bytes());
+                cu[4..8].copy_from_slice(&1u32.to_le_bytes());
+                let _ = stream.write_all(&cu);
+            }
             if let Ok(w) = stream.try_clone() {
                 *writer_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
             }
@@ -430,6 +454,48 @@ pub fn connect_idroid(
                         } else {
                             eprintln!("xnu-wayland-display: iDroid panel power={a} hz={b}");
                         }
+                    }
+                    MAGIC_IDCB => {
+                        let cw = a;
+                        let ch = b;
+                        let img_seq = c;
+                        let bytes = (cw as usize).saturating_mul(ch as usize).saturating_mul(4);
+                        if cw == 0 || ch == 0 || cw > 1024 || ch > 1024 || bytes == 0 {
+                            break;
+                        }
+                        let mut cbuf = vec![0u8; bytes];
+                        let mut dummy_fd = None;
+                        if stream.read_exact_with_fd(&mut cbuf, &mut dummy_fd).is_err() {
+                            break;
+                        }
+                        let mut g = frame_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        g.cursor_img_w = cw;
+                        g.cursor_img_h = ch;
+                        g.cursor_img_seq = img_seq;
+                        g.cursor_rgba = Some(cbuf);
+                        g.cursor_dirty_seq = g.cursor_dirty_seq.wrapping_add(1).max(1);
+                        frame_cvar_bg.notify_one();
+                    }
+                    MAGIC_IDCP => {
+                        let x = (a & 0xFFFF) as u16 as i16 as i32;
+                        let y = ((a >> 16) & 0xFFFF) as u16 as i16 as i32;
+                        let w = b & 0xFFFF;
+                        let h = (b >> 16) & 0xFFFF;
+                        let visible = (c & 0x8000_0000) != 0;
+                        let spw = c & 0xFFFF;
+                        let sph = (c >> 16) & 0x7FFF;
+                        let mut g = frame_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        g.cursor_x = x;
+                        g.cursor_y = y;
+                        g.cursor_w = w;
+                        g.cursor_h = h;
+                        g.cursor_visible = visible;
+                        if spw > 0 && sph > 0 {
+                            g.cursor_panel_w = spw;
+                            g.cursor_panel_h = sph;
+                        }
+                        g.cursor_dirty_seq = g.cursor_dirty_seq.wrapping_add(1).max(1);
+                        frame_cvar_bg.notify_one();
                     }
                     MAGIC_IDSR => {
                         // Upstream iDroid sensor rate notification (16 bytes total), safe to ignore.
@@ -584,7 +650,17 @@ pub fn connect_idroid(
         }
     })));
 
-    (IdroidSource { frame, frame_cvar, last_seq: 0, last_direct_seq: 0 }, input_sink)
+    (
+        IdroidSource {
+            frame,
+            frame_cvar,
+            last_seq: 0,
+            last_direct_seq: 0,
+            last_cursor_dirty_seq: 0,
+            last_cursor_img_seq: 0,
+        },
+        input_sink,
+    )
 }
 
 impl FrameSource for IdroidSource {
@@ -615,11 +691,15 @@ impl FrameSource for IdroidSource {
     fn wait_direct_frame(&mut self, timeout: Duration) -> Option<DirectFrame> {
         let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         let last = self.last_direct_seq;
-        let has_new = |s: &SharedFrame| s.direct.as_ref().map(|d| d.seq != 0 && d.seq != last).unwrap_or(false);
-        if !has_new(&g) {
+        let last_c = self.last_cursor_dirty_seq;
+        let has_event = |s: &SharedFrame| {
+            s.direct.as_ref().map(|d| d.seq != 0 && d.seq != last).unwrap_or(false)
+                || (s.cursor_dirty_seq != 0 && s.cursor_dirty_seq != last_c)
+        };
+        if !has_event(&g) {
             let (guard, _) = self
                 .frame_cvar
-                .wait_timeout_while(g, timeout, |s| !has_new(s))
+                .wait_timeout_while(g, timeout, |s| !has_event(s))
                 .unwrap_or_else(|e| e.into_inner());
             g = guard;
         }
@@ -643,6 +723,32 @@ impl FrameSource for IdroidSource {
             seq: dm.seq,
             is_dmabuf: dm.is_dmabuf,
             dmabuf_fd,
+        })
+    }
+    fn poll_cursor_update(&mut self) -> Option<CursorUpdate> {
+        let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if g.cursor_dirty_seq == 0 || g.cursor_dirty_seq == self.last_cursor_dirty_seq {
+            return None;
+        }
+        self.last_cursor_dirty_seq = g.cursor_dirty_seq;
+        let rgba = if g.cursor_img_seq != self.last_cursor_img_seq {
+            self.last_cursor_img_seq = g.cursor_img_seq;
+            g.cursor_rgba.take()
+        } else {
+            None
+        };
+        Some(CursorUpdate {
+            img_seq: g.cursor_img_seq,
+            img_w: g.cursor_img_w,
+            img_h: g.cursor_img_h,
+            rgba,
+            x: g.cursor_x,
+            y: g.cursor_y,
+            w: g.cursor_w,
+            h: g.cursor_h,
+            panel_w: g.cursor_panel_w,
+            panel_h: g.cursor_panel_h,
+            visible: g.cursor_visible,
         })
     }
     fn fill_frame(&mut self, width: u32, height: u32, stride: u32, dst: &mut [u8]) -> bool {

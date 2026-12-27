@@ -52,6 +52,21 @@ pub struct DirectFrame {
     pub dmabuf_fd: Option<OwnedFd>,
 }
 
+#[derive(Clone, Debug)]
+pub struct CursorUpdate {
+    pub img_seq: u32,
+    pub img_w: u32,
+    pub img_h: u32,
+    pub rgba: Option<Vec<u8>>,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub panel_w: u32,
+    pub panel_h: u32,
+    pub visible: bool,
+}
+
 pub trait FrameSource: Send {
     /// Fill `dst` (width * height * 4 bytes, XRGB8888 / BGRX8888 little-endian) with the next frame.
     /// Returns `true` if `dst` was updated and should be committed.
@@ -72,13 +87,18 @@ pub trait FrameSource: Send {
         None
     }
 
-    /// Block until a new direct frame arrives or `timeout` elapses (event-driven zero-poll).
+    /// Block until a new direct frame or cursor update arrives, or `timeout` elapses.
     fn wait_direct_frame(&mut self, timeout: std::time::Duration) -> Option<DirectFrame> {
         if let Some(f) = self.poll_direct_frame() {
             return Some(f);
         }
         std::thread::sleep(timeout.min(std::time::Duration::from_millis(1)));
         self.poll_direct_frame()
+    }
+
+    /// Poll latest hardware cursor image/position update (iDroid 'IDCB'/'IDCP').
+    fn poll_cursor_update(&mut self) -> Option<CursorUpdate> {
+        None
     }
 }
 

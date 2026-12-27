@@ -50,6 +50,7 @@ const fn iowr<T>(ty: u8, nr: u8) -> libc::Ioctl {
 const DRM_IOCTL_BASE: u8 = b'd';
 const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
+const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
 const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 
 #[repr(C)]
@@ -220,8 +221,105 @@ struct DrmModeCreateDumb {
 
 #[repr(C)]
 #[derive(Default)]
+struct DrmModeMapDumb {
+    handle: u32,
+    pad: u32,
+    offset: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct DrmModeDestroyDumb {
     handle: u32,
+}
+
+struct CursorDumbFb {
+    handle: u32,
+    fb_id: u32,
+    width: u32,
+    height: u32,
+}
+
+fn destroy_cursor_fb(drm_fd: RawFd, fb: CursorDumbFb) {
+    unsafe {
+        let mut id = fb.fb_id;
+        let _ = drm_ioctl(drm_fd, iowr::<u32>(DRM_IOCTL_BASE, 0xAF), &mut id);
+        let mut dd = DrmModeDestroyDumb { handle: fb.handle };
+        let _ = drm_ioctl(drm_fd, iowr::<DrmModeDestroyDumb>(DRM_IOCTL_BASE, 0xB4), &mut dd);
+    }
+}
+
+fn create_cursor_fb(drm_fd: RawFd, w: u32, h: u32, rgba: &[u8]) -> Option<CursorDumbFb> {
+    let mut dumb = DrmModeCreateDumb {
+        width: w,
+        height: h,
+        bpp: 32,
+        ..Default::default()
+    };
+    if unsafe { drm_ioctl(drm_fd, iowr::<DrmModeCreateDumb>(DRM_IOCTL_BASE, 0xB2), &mut dumb) }.is_err() {
+        return None;
+    }
+    let mut map = DrmModeMapDumb {
+        handle: dumb.handle,
+        ..Default::default()
+    };
+    if unsafe { drm_ioctl(drm_fd, iowr::<DrmModeMapDumb>(DRM_IOCTL_BASE, 0xB3), &mut map) }.is_err() {
+        let mut dd = DrmModeDestroyDumb { handle: dumb.handle };
+        let _ = unsafe { drm_ioctl(drm_fd, iowr::<DrmModeDestroyDumb>(DRM_IOCTL_BASE, 0xB4), &mut dd) };
+        return None;
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            dumb.size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            drm_fd,
+            map.offset as libc::off_t,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        let mut dd = DrmModeDestroyDumb { handle: dumb.handle };
+        let _ = unsafe { drm_ioctl(drm_fd, iowr::<DrmModeDestroyDumb>(DRM_IOCTL_BASE, 0xB4), &mut dd) };
+        return None;
+    }
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(ptr as *mut u8, dumb.size as usize);
+        let pitch = dumb.pitch as usize;
+        for y in 0..(h as usize) {
+            for x in 0..(w as usize) {
+                let si = (y * (w as usize) + x) * 4;
+                let di = y * pitch + x * 4;
+                if si + 4 <= rgba.len() && di + 4 <= dst.len() {
+                    // RGBA -> ARGB8888 (little-endian BGRA)
+                    dst[di] = rgba[si + 2];
+                    dst[di + 1] = rgba[si + 1];
+                    dst[di + 2] = rgba[si];
+                    dst[di + 3] = rgba[si + 3];
+                }
+            }
+        }
+        libc::munmap(ptr, dumb.size as usize);
+    }
+    let mut fb_cmd = DrmModeFbCmd2 {
+        width: w,
+        height: h,
+        pixel_format: DRM_FORMAT_ARGB8888,
+        handles: [dumb.handle, 0, 0, 0],
+        pitches: [dumb.pitch, 0, 0, 0],
+        ..Default::default()
+    };
+    if unsafe { drm_ioctl(drm_fd, iowr::<DrmModeFbCmd2>(DRM_IOCTL_BASE, 0xB8), &mut fb_cmd) }.is_err() {
+        let mut dd = DrmModeDestroyDumb { handle: dumb.handle };
+        let _ = unsafe { drm_ioctl(drm_fd, iowr::<DrmModeDestroyDumb>(DRM_IOCTL_BASE, 0xB4), &mut dd) };
+        return None;
+    }
+    Some(CursorDumbFb {
+        handle: dumb.handle,
+        fb_id: fb_cmd.fb_id,
+        width: w,
+        height: h,
+    })
 }
 
 unsafe fn drm_ioctl<T>(fd: RawFd, req: libc::Ioctl, arg: &mut T) -> Result<(), std::io::Error> {
@@ -745,6 +843,7 @@ pub fn run_direct_drm(
         .map_err(|e| format!("GETPLANERESOURCES: {e}"))?;
 
     let mut chosen_plane = 0u32;
+    let mut cursor_plane = 0u32;
     for &pid in &plane_ids {
         let mut gp = DrmModeGetPlane {
             plane_id: pid,
@@ -753,16 +852,20 @@ pub fn run_direct_drm(
         if unsafe { drm_ioctl(fd, iowr::<DrmModeGetPlane>(DRM_IOCTL_BASE, 0xB6), &mut gp) }.is_err() {
             continue;
         }
+        let compat = (gp.possible_crtcs & (1u32 << chosen_crtc_idx)) != 0;
         if gp.crtc_id == chosen_crtc {
             chosen_plane = pid;
-            break;
-        }
-        if chosen_plane == 0 && (gp.possible_crtcs & (1u32 << chosen_crtc_idx)) != 0 {
+        } else if chosen_plane == 0 && compat {
             chosen_plane = pid;
+        } else if cursor_plane == 0 && compat && pid != chosen_plane {
+            cursor_plane = pid;
         }
     }
     if chosen_plane == 0 {
         return Err("no usable DRM plane found for CRTC".into());
+    }
+    if cursor_plane != 0 {
+        eprintln!("xnu-wayland-display(direct-drm): DPU multi-layer hardware cursor plane={cursor_plane}");
     }
 
     // 3. Create one-time black dumb FB so CRTC is active at native mode (3048x2032 @ 144Hz)
@@ -807,8 +910,10 @@ pub fn run_direct_drm(
         spawn_evdev_thread(panel_w, panel_h, sink, stop.clone());
     }
 
-    // 4. Zero-copy DMA-BUF present loop directly onto hardware DPU plane
+    // 4. Zero-copy DMA-BUF present loop directly onto hardware DPU plane + hardware cursor plane
     let mut fb_cache: HashMap<u32, CachedFb> = HashMap::new();
+    let mut cursor_fb: Option<CursorDumbFb> = None;
+    let mut cursor_plane_ok = cursor_plane != 0;
     let mut last_seq = 0u32;
     let start = Instant::now();
     let mut first_ok = false;
@@ -819,7 +924,77 @@ pub fn run_direct_drm(
                 break;
             }
         }
-        if let Some(df) = source.wait_direct_frame(Duration::from_millis(50)) {
+        let df_opt = source.wait_direct_frame(Duration::from_millis(50));
+
+        // Update DPU multi-layer hardware cursor plane (plane #2, 0ms GPU, 144Hz!)
+        if cursor_plane_ok {
+            if let Some(cu) = source.poll_cursor_update() {
+                if let Some(rgba) = cu.rgba {
+                    if let Some(new_fb) = create_cursor_fb(fd, cu.img_w, cu.img_h, &rgba) {
+                        if let Some(old) = cursor_fb.replace(new_fb) {
+                            destroy_cursor_fb(fd, old);
+                        }
+                    }
+                }
+                if cu.visible {
+                    if let Some(ref cfb) = cursor_fb {
+                        let pw = (if cu.panel_w > 0 { cu.panel_w } else { panel_w }).max(1) as i64;
+                        let ph = (if cu.panel_h > 0 { cu.panel_h } else { panel_h }).max(1) as i64;
+                        let mw = chosen_mode.hdisplay as i64;
+                        let mh = chosen_mode.vdisplay as i64;
+                        let cw_raw = if cu.w > 0 { cu.w as i64 } else { cfb.width as i64 };
+                        let ch_raw = if cu.h > 0 { cu.h as i64 } else { cfb.height as i64 };
+                        let dx = (cu.x as i64 * mw) / pw;
+                        let dy = (cu.y as i64 * mh) / ph;
+                        let dw = ((cw_raw * mw) / pw).max(1);
+                        let dh = ((ch_raw * mh) / ph).max(1);
+                        // Clip to screen bounds so DPU SETPLANE never rejects edge positions
+                        let x0 = dx.clamp(0, mw.saturating_sub(1));
+                        let y0 = dy.clamp(0, mh.saturating_sub(1));
+                        let x1 = (dx + dw).clamp(x0, mw);
+                        let y1 = (dy + dh).clamp(y0, mh);
+                        let vis_w = (x1 - x0) as u32;
+                        let vis_h = (y1 - y0) as u32;
+                        if vis_w > 0 && vis_h > 0 {
+                            let sx = (((x0 - dx) * cfb.width as i64) / dw).max(0) as u32;
+                            let sy = (((y0 - dy) * cfb.height as i64) / dh).max(0) as u32;
+                            let sw = ((vis_w as i64 * cfb.width as i64) / dw).clamp(1, cfb.width as i64 - sx as i64) as u32;
+                            let sh = ((vis_h as i64 * cfb.height as i64) / dh).clamp(1, cfb.height as i64 - sy as i64) as u32;
+                            let mut sp = DrmModeSetPlane {
+                                plane_id: cursor_plane,
+                                crtc_id: chosen_crtc,
+                                fb_id: cfb.fb_id,
+                                flags: 0,
+                                crtc_x: x0 as i32,
+                                crtc_y: y0 as i32,
+                                crtc_w: vis_w,
+                                crtc_h: vis_h,
+                                src_x: sx << 16,
+                                src_y: sy << 16,
+                                src_h: sh << 16,
+                                src_w: sw << 16,
+                            };
+                            if let Err(e) = unsafe {
+                                drm_ioctl(fd, iowr::<DrmModeSetPlane>(DRM_IOCTL_BASE, 0xB7), &mut sp)
+                            } {
+                                eprintln!("xnu-wayland-display(direct-drm): cursor plane {cursor_plane} disabled ({e})");
+                                cursor_plane_ok = false;
+                            }
+                        }
+                    }
+                } else {
+                    let mut sp = DrmModeSetPlane {
+                        plane_id: cursor_plane,
+                        crtc_id: 0,
+                        fb_id: 0,
+                        ..Default::default()
+                    };
+                    let _ = unsafe { drm_ioctl(fd, iowr::<DrmModeSetPlane>(DRM_IOCTL_BASE, 0xB7), &mut sp) };
+                }
+            }
+        }
+
+        if let Some(df) = df_opt {
             if df.seq != last_seq && df.is_dmabuf {
                 last_seq = df.seq;
                 let need_import = match fb_cache.get(&df.surface_id) {
@@ -908,6 +1083,9 @@ pub fn run_direct_drm(
     }
 
     stop.store(true, Ordering::Relaxed);
+    if let Some(cfb) = cursor_fb {
+        destroy_cursor_fb(fd, cfb);
+    }
     for (_, fb) in fb_cache {
         destroy_fb(fd, fb);
     }
