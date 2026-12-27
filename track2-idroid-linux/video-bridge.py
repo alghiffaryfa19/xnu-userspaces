@@ -89,46 +89,82 @@ class FfmpegDecoder:
         self.cond = threading.Condition(self.lock)
 
         iris = has_v4l2_iris()
+        env = os.environ.copy()
         if codec == "h264":
-            decoders = (["h264_v4l2m2m", "h264"] if iris else ["h264"])
             in_fmt = "h264"
+            if iris:
+                env["LIBVA_DRIVER_NAME"] = "v4l2"
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-hwaccel", "vaapi", "-hwaccel_device", "/dev/dri/renderD128",
+                    "-f", in_fmt, "-i", "pipe:0",
+                    "-vf", f"scale={width}:{height},format=nv12",
+                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+                ]
+                self.decoder_name = "h264_vaapi(iris)"
+            else:
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-c:v", "h264", "-f", in_fmt, "-i", "pipe:0",
+                    "-vf", f"scale={width}:{height},format=nv12",
+                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+                ]
+                self.decoder_name = "h264"
         elif codec == "hevc":
-            decoders = (["hevc_v4l2m2m", "hevc"] if iris else ["hevc"])
             in_fmt = "hevc"
+            if iris:
+                env["LIBVA_DRIVER_NAME"] = "v4l2"
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-hwaccel", "vaapi", "-hwaccel_device", "/dev/dri/renderD128",
+                    "-f", in_fmt, "-i", "pipe:0",
+                    "-vf", f"scale={width}:{height},format=nv12",
+                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+                ]
+                self.decoder_name = "hevc_vaapi(iris)"
+            else:
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-c:v", "hevc", "-f", in_fmt, "-i", "pipe:0",
+                    "-vf", f"scale={width}:{height},format=nv12",
+                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+                ]
+                self.decoder_name = "hevc"
         elif codec == "vp9":
-            decoders = ["vp9"]
-            in_fmt = "ivf"
-        else:
-            decoders = ["libdav1d", "av1"]
-            in_fmt = "ivf"
-
-        last_err = None
-        for dec in decoders:
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
                 "-fflags", "nobuffer", "-flags", "low_delay",
-                "-c:v", dec, "-f", in_fmt, "-i", "pipe:0",
+                "-c:v", "vp9", "-f", "ivf", "-i", "pipe:0",
                 "-vf", f"scale={width}:{height},format=nv12",
                 "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
             ]
-            try:
-                p = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    bufsize=0,
-                )
-                if init_bytes:
-                    p.stdin.write(init_bytes)
-                    p.stdin.flush()
-                self.proc = p
-                self.decoder_name = dec
-                break
-            except OSError as e:
-                last_err = e
-        if self.proc is None:
-            raise RuntimeError(f"failed to start ffmpeg decoder: {last_err}")
+            self.decoder_name = "vp9"
+        else:
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-fflags", "nobuffer", "-flags", "low_delay",
+                "-c:v", "libdav1d", "-f", "ivf", "-i", "pipe:0",
+                "-vf", f"scale={width}:{height},format=nv12",
+                "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+            ]
+            self.decoder_name = "libdav1d"
+
+        p = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            env=env,
+        )
+        if init_bytes:
+            p.stdin.write(init_bytes)
+            p.stdin.flush()
+        self.proc = p
 
         self.reader = threading.Thread(target=self._read_loop, daemon=True)
         self.reader.start()
@@ -322,6 +358,7 @@ def main() -> int:
     try:
         while True:
             conn, _ = srv.accept()
+            print("video-bridge: accepted guest decoder connection", flush=True)
             t = threading.Thread(target=handle_client, args=(conn,), daemon=True)
             t.start()
     finally:
