@@ -1,0 +1,59 @@
+From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
+Subject: [PATCH] macos: switch runtime identity to MacBookPro18,3 and unlock 120Hz ProMotion
+
+1. Raise hostlink::kMaxFps from 60 to 120 so --refresh 120 is not capped at 60 fps.
+2. Advertise MacBookPro18,3 (J314sAP / J314s, MacBook Pro 14-inch ProMotion)
+   via sysctl hw.model/hw.product/hw.target/hw.targettype.
+---
+ kernel/bsd_sysctl.cpp | 10 +++++-----
+ kernel/hostlink.h     |  2 +-
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/kernel/bsd_sysctl.cpp b/kernel/bsd_sysctl.cpp
+index 1111111..2222222 100644
+--- a/kernel/bsd_sysctl.cpp
++++ b/kernel/bsd_sysctl.cpp
+@@ -207,8 +207,8 @@ std::vector<Entry> build_table() {
+     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
+     {"kern.dyld_flags", {0}, [] { return i64(0); }},
+     {"hw.osenvironment", {0}, [] { return str(""); }},
+-    {"hw.target", {0}, [] { return str(loader::is_macos() ? "J313AP" : identity::get().board); }},
+-    {"hw.jetsam_properties_product_type", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
++    {"hw.target", {0}, [] { return str(loader::is_macos() ? "J314sAP" : identity::get().board); }},
++    {"hw.jetsam_properties_product_type", {0}, [] { return str(loader::is_macos() ? "J314s" : identity::get().target_type); }},
+     {"hw.ephemeral_storage", {0}, [] { return i32(0); }},
+     {"hw.features.allows_security_research", {0}, [] { return i32(0); }},
+     {"security.mac.lockdown_mode_state", {0}, [] { return i32(0); }},
+@@ -218,7 +218,7 @@ std::vector<Entry> build_table() {
+     {"kern.bootobjectspath", {0}, [] { return str(""); }},
+     {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
+     {"hw.machine", {6, 1}, [] { return str(loader::is_macos() ? "arm64" : identity::get().machine); }},
+-    {"hw.model", {6, 2}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().board); }},
++    {"hw.model", {6, 2}, [] { return str(loader::is_macos() ? "MacBookPro18,3" : identity::get().board); }},
+     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
+     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
+     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
+@@ -242,8 +242,8 @@ std::vector<Entry> build_table() {
+     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
+     {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
+     {"hw.pagesize32", {0}, [] { return i64(16384); }},
+-    {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
+-    {"hw.product", {0}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().machine); }},
++    {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J314s" : identity::get().target_type); }},
++    {"hw.product", {0}, [] { return str(loader::is_macos() ? "MacBookPro18,3" : identity::get().machine); }},
+     {"hw.nperflevels", {0}, [] { return i32(cpu_topo::info().heterogeneous ? 2 : 1); }},
+     {"hw.perflevel0.name", {0}, [] { return str("Performance"); }},
+     {"hw.perflevel0.physicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+diff --git a/kernel/hostlink.h b/kernel/hostlink.h
+index 1111111..2222222 100644
+--- a/kernel/hostlink.h
++++ b/kernel/hostlink.h
+@@ -288,7 +288,7 @@ struct Picture {
+   uint32_t surface_id = 0;
+   uint32_t pixel_offset = 0;
+ };
+-inline constexpr int kMaxFps = 60;
++inline constexpr int kMaxFps = 120;
+ // Nominal-deadline scanout pacer: advances `next_scan_us` by the full refresh period while
+ // allowing bounded early delivery (period / 10) for VSync jitter. Steady refresh-rate swaps
+ // do not phase-beat against the throttle, idle gaps reset the deadline without accumulating

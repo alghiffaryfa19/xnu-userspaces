@@ -70,6 +70,7 @@ jobs:
           git -C idroid-src checkout -q FETCH_HEAD
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0003-ikernel-nativemetal-direct-msm.patch"
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0004-fwprep-macos-backlight.patch"
+          git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0005-macos-pro-promotion-120hz.patch"
 
           cmake -S idroid-src -B build-ikernel -DCMAKE_BUILD_TYPE=Release
           cmake --build build-ikernel --target ikernel -j"$(nproc)"
