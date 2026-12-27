@@ -819,7 +819,7 @@ pub fn run_direct_drm(
                 break;
             }
         }
-        if let Some(df) = source.poll_direct_frame() {
+        if let Some(df) = source.wait_direct_frame(Duration::from_millis(50)) {
             if df.seq != last_seq && df.is_dmabuf {
                 last_seq = df.seq;
                 let need_import = match fb_cache.get(&df.surface_id) {
@@ -904,8 +904,6 @@ pub fn run_direct_drm(
                     }
                 }
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(1));
         }
     }
 

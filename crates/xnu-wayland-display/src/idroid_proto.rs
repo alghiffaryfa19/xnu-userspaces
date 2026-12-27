@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const MAGIC_IDFB: u32 = 0x4246_4449; // 'IDFB'
@@ -133,6 +133,7 @@ struct SharedFrame {
 
 pub struct IdroidSource {
     frame: Arc<Mutex<SharedFrame>>,
+    frame_cvar: Arc<Condvar>,
     last_seq: u32,
     last_direct_seq: u32,
 }
@@ -242,9 +243,11 @@ pub fn connect_idroid(
     log_input: bool,
 ) -> (IdroidSource, InputSink) {
     let frame = Arc::new(Mutex::new(SharedFrame::default()));
+    let frame_cvar = Arc::new(Condvar::new());
     let writer: Arc<Mutex<Option<PanelStream>>> = Arc::new(Mutex::new(None));
 
     let frame_bg = Arc::clone(&frame);
+    let frame_cvar_bg = Arc::clone(&frame_cvar);
     let writer_bg = Arc::clone(&writer);
     std::thread::spawn(move || {
         let (bright_tx, bright_rx) = std::sync::mpsc::channel::<u32>();
@@ -374,6 +377,7 @@ pub fn connect_idroid(
                                 seq: next_seq,
                                 is_dmabuf: false,
                             });
+                            frame_cvar_bg.notify_one();
                         }
                     }
                     MAGIC_IDDB => {
@@ -410,6 +414,7 @@ pub fn connect_idroid(
                             seq: next_seq,
                             is_dmabuf: true,
                         });
+                        frame_cvar_bg.notify_one();
                     }
                     MAGIC_IDPW => {
                         if c > 0 {
@@ -579,7 +584,7 @@ pub fn connect_idroid(
         }
     })));
 
-    (IdroidSource { frame, last_seq: 0, last_direct_seq: 0 }, input_sink)
+    (IdroidSource { frame, frame_cvar, last_seq: 0, last_direct_seq: 0 }, input_sink)
 }
 
 impl FrameSource for IdroidSource {
@@ -587,6 +592,39 @@ impl FrameSource for IdroidSource {
         let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         let dm = g.direct.as_ref()?.clone();
         if dm.seq == self.last_direct_seq {
+            return None;
+        }
+        self.last_direct_seq = dm.seq;
+        let dmabuf_fd = if dm.is_dmabuf {
+            g.pending_dmabuf_fds.remove(&dm.surface_id)
+        } else {
+            None
+        };
+        Some(DirectFrame {
+            surface_id: dm.surface_id,
+            path: dm.path,
+            width: dm.width,
+            height: dm.height,
+            stride: dm.stride,
+            offset: dm.offset,
+            seq: dm.seq,
+            is_dmabuf: dm.is_dmabuf,
+            dmabuf_fd,
+        })
+    }
+    fn wait_direct_frame(&mut self, timeout: Duration) -> Option<DirectFrame> {
+        let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        let last = self.last_direct_seq;
+        let has_new = |s: &SharedFrame| s.direct.as_ref().map(|d| d.seq != 0 && d.seq != last).unwrap_or(false);
+        if !has_new(&g) {
+            let (guard, _) = self
+                .frame_cvar
+                .wait_timeout_while(g, timeout, |s| !has_new(s))
+                .unwrap_or_else(|e| e.into_inner());
+            g = guard;
+        }
+        let dm = g.direct.clone()?;
+        if dm.seq == 0 || dm.seq == self.last_direct_seq {
             return None;
         }
         self.last_direct_seq = dm.seq;

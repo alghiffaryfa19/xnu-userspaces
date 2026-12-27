@@ -71,6 +71,15 @@ pub trait FrameSource: Send {
     fn poll_direct_frame(&mut self) -> Option<DirectFrame> {
         None
     }
+
+    /// Block until a new direct frame arrives or `timeout` elapses (event-driven zero-poll).
+    fn wait_direct_frame(&mut self, timeout: std::time::Duration) -> Option<DirectFrame> {
+        if let Some(f) = self.poll_direct_frame() {
+            return Some(f);
+        }
+        std::thread::sleep(timeout.min(std::time::Duration::from_millis(1)));
+        self.poll_direct_frame()
+    }
 }
 
 pub fn fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
