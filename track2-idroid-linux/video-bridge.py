@@ -3,13 +3,14 @@
 """Linux Qualcomm Iris V4L2 / FFmpeg Hardware Video Decoder Bridge for iDroid VideoToolbox.
 
 Listens on <idroid-home>/avc.sock and speaks iDroid's AvcProtocol (big-endian u32 framing):
-  - Admission byte: 0x80 | AVC(1) | HEVC(2) | SURFACES(64) = 0xC3
-  - Session header: magic ('IAV1'/'IHV1' | optional bit31 surfaces), width, height, VPS/SPS/PPS
-  - Per-sample: Annex-B access unit -> ffmpeg (h264_v4l2m2m / hevc_v4l2m2m on Qualcomm Iris
-    /dev/video17, with automatic software fallback) -> tight NV12 frames returned to guest.
+  - Admission byte: 0x80 | AVC(1) | HEVC(2) | VP9(8) | AV1(16) | SURFACES(64) = 0xDB
+  - Session header: magic ('IAV1'/'IHV1'/'IVP9'/'IAO1' | optional bit31 surfaces),
+    width, height, codec config (SPS/PPS/VPS for H.264/HEVC, config record for VP9/AV1).
+  - Streams Annex-B (H.264/HEVC) or IVF (VP9/AV1) into ffmpeg (Qualcomm Iris V4L2 M2M
+    h264_v4l2m2m / hevc_v4l2m2m / vp9_v4l2m2m with automatic SW/libdav1d fallback)
+    and returns tight NV12 frames to macOS VideoToolbox.
 """
 import os
-import select
 import shutil
 import socket
 import struct
@@ -20,7 +21,9 @@ import time
 
 MAGIC_AVC = 0x49415631   # 'IAV1'
 MAGIC_HEVC = 0x49485631  # 'IHV1'
-ADMISSION_BYTE = bytes([0x80 | 1 | 2 | 64])  # AVC | HEVC | SURFACES
+MAGIC_VP9 = 0x49565039   # 'IVP9'
+MAGIC_AV1 = 0x49414F31   # 'IAO1'
+ADMISSION_BYTE = bytes([0x80 | 1 | 2 | 8 | 16 | 64])  # AVC | HEVC | VP9 | AV1 | SURFACES
 MAX_SAMPLE = 4 * 1024 * 1024
 
 
@@ -52,6 +55,17 @@ def read_param_nalu(sock: socket.socket) -> bytes:
     return data
 
 
+def ivf_header(fourcc: bytes, width: int, height: int) -> bytes:
+    return struct.pack(
+        "<4sHH4sHHIIII",
+        b"DKIF", 0, 32, fourcc, width, height, 60, 1, 0, 0,
+    )
+
+
+def ivf_frame(payload: bytes, pts: int) -> bytes:
+    return struct.pack("<IQ", len(payload), pts) + payload
+
+
 def has_v4l2_iris() -> bool:
     return os.path.exists("/dev/video17") or any(
         os.path.exists(f"/dev/video{i}") for i in range(16, 36)
@@ -59,25 +73,35 @@ def has_v4l2_iris() -> bool:
 
 
 class FfmpegDecoder:
-    """Streaming Annex-B -> tight NV12 decoder backed by Qualcomm Iris V4L2 M2M (or SW fallback)."""
+    """Streaming Annex-B / IVF -> tight NV12 decoder backed by Qualcomm Iris V4L2 M2M (or SW fallback)."""
 
-    def __init__(self, codec: str, width: int, height: int, csd: bytes):
+    def __init__(self, codec: str, width: int, height: int, init_bytes: bytes):
         self.codec = codec
         self.width = width
         self.height = height
+        self.is_ivf = codec in ("vp9", "av1")
         self.frame_bytes = width * height * 3 // 2
         self.proc = None
         self.frames = []
         self.eof = False
+        self.pts = 0
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
 
-        decoders = []
-        if has_v4l2_iris():
-            decoders.append("hevc_v4l2m2m" if codec == "hevc" else "h264_v4l2m2m")
-        decoders.append("hevc" if codec == "hevc" else "h264")
+        iris = has_v4l2_iris()
+        if codec == "h264":
+            decoders = (["h264_v4l2m2m", "h264"] if iris else ["h264"])
+            in_fmt = "h264"
+        elif codec == "hevc":
+            decoders = (["hevc_v4l2m2m", "hevc"] if iris else ["hevc"])
+            in_fmt = "hevc"
+        elif codec == "vp9":
+            decoders = ["vp9"]
+            in_fmt = "ivf"
+        else:
+            decoders = ["libdav1d", "av1"]
+            in_fmt = "ivf"
 
-        in_fmt = "hevc" if codec == "hevc" else "h264"
         last_err = None
         for dec in decoders:
             cmd = [
@@ -95,8 +119,9 @@ class FfmpegDecoder:
                     stderr=subprocess.PIPE,
                     bufsize=0,
                 )
-                p.stdin.write(csd)
-                p.stdin.flush()
+                if init_bytes:
+                    p.stdin.write(init_bytes)
+                    p.stdin.flush()
                 self.proc = p
                 self.decoder_name = dec
                 break
@@ -129,7 +154,11 @@ class FfmpegDecoder:
 
     def push(self, au: bytes):
         if self.proc and self.proc.stdin:
-            self.proc.stdin.write(au)
+            if self.is_ivf:
+                self.proc.stdin.write(ivf_frame(au, self.pts))
+                self.pts += 1
+            else:
+                self.proc.stdin.write(au)
             self.proc.stdin.flush()
 
     def finish_input(self):
@@ -168,6 +197,8 @@ class FfmpegDecoder:
 
 def handle_client(conn: socket.socket):
     dec = None
+    delivered = 0
+    codec = "?"
     try:
         conn.settimeout(10.0)
         conn.sendall(ADMISSION_BYTE)
@@ -178,31 +209,42 @@ def handle_client(conn: socket.socket):
             codec = "h264"
         elif base_magic == MAGIC_HEVC:
             codec = "hevc"
+        elif base_magic == MAGIC_VP9:
+            codec = "vp9"
+        elif base_magic == MAGIC_AV1:
+            codec = "av1"
         else:
+            print(f"video-bridge: unknown magic 0x{magic:08x}", flush=True)
             return
         width = recv_u32(conn)
         height = recv_u32(conn)
         if width <= 0 or height <= 0 or (width | height) & 1 or width > 4096 or height > 4096:
+            print(f"video-bridge: bad dims {width}x{height}", flush=True)
             return
         if codec == "hevc":
-            csd = read_param_nalu(conn) + read_param_nalu(conn) + read_param_nalu(conn)
+            init_bytes = read_param_nalu(conn) + read_param_nalu(conn) + read_param_nalu(conn)
+        elif codec == "h264":
+            init_bytes = read_param_nalu(conn) + read_param_nalu(conn)
         else:
-            csd = read_param_nalu(conn) + read_param_nalu(conn)
+            cfg_len = recv_u32(conn)
+            if cfg_len > 65536:
+                raise ValueError(f"oversized config: {cfg_len}")
+            if cfg_len:
+                _ = recv_exact(conn, cfg_len)
+            init_bytes = ivf_header(b"VP90" if codec == "vp9" else b"AV01", width, height)
 
-        dec = FfmpegDecoder(codec, width, height, csd)
+        dec = FfmpegDecoder(codec, width, height, init_bytes)
         print(
-            f"video-bridge: {codec.upper()} {width}x{height} -> {dec.decoder_name} (surfaces={surfaces})",
+            f"video-bridge: session {codec.upper()} {width}x{height} -> {dec.decoder_name} (surfaces={surfaces})",
             flush=True,
         )
         send_u32(conn, 0)  # 8-bit NV12 ('420v')
 
         pending_tags = []
-        delivered = 0
         conn.settimeout(300.0)
         while True:
             size = recv_u32(conn)
             if size == 0:
-                # Drain/EOS
                 dec.finish_input()
                 while pending_tags:
                     frame = dec.pop_frame(1.5)
@@ -217,8 +259,8 @@ def handle_client(conn: socket.socket):
                     else:
                         conn.sendall(frame)
                     delivered += 1
-                send_u32(conn, 0)  # end of drain reply
-                send_u32(conn, 0)  # EOS complete
+                send_u32(conn, 0)
+                send_u32(conn, 0)
                 break
 
             if size > MAX_SAMPLE:
@@ -228,7 +270,6 @@ def handle_client(conn: socket.socket):
             pending_tags.append(tag)
             dec.push(au)
 
-            # Deliver any ready frames (short wait for first frame, instant drain for rest)
             wait_s = 0.08 if delivered == 0 else 0.005
             while pending_tags:
                 frame = dec.pop_frame(wait_s)
@@ -244,12 +285,16 @@ def handle_client(conn: socket.socket):
                 else:
                     conn.sendall(frame)
                 delivered += 1
-            send_u32(conn, 0)  # end of frames for this sample
-    except (EOFError, OSError, ValueError, RuntimeError):
+            send_u32(conn, 0)
+    except EOFError:
         pass
+    except Exception as e:
+        print(f"video-bridge: {codec} error after {delivered} frames: {e}", flush=True)
     finally:
         if dec:
             dec.close()
+        if delivered:
+            print(f"video-bridge: {codec} closed (delivered={delivered} frames)", flush=True)
         try:
             conn.close()
         except OSError:
