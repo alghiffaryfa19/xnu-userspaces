@@ -916,7 +916,8 @@ pub fn run_direct_drm(
     let want_ubwc = std::env::var("IDROID_DRM_UBWC").map(|v| v == "1").unwrap_or(false);
     let mut fb_cache: HashMap<u32, CachedFb> = HashMap::new();
     let mut cursor_fb: Option<CursorDumbFb> = None;
-    let mut cursor_plane_ok = cursor_plane != 0;
+    let want_hw_cursor = std::env::var("IDROID_DRM_HW_CURSOR").map(|v| v == "1").unwrap_or(false);
+    let mut cursor_plane_ok = want_hw_cursor && cursor_plane != 0;
     let mut last_seq = 0u32;
     let start = Instant::now();
     let mut first_ok = false;

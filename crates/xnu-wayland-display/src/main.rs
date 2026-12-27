@@ -298,7 +298,9 @@ fn main() {
         let sock = socket_path.expect("--socket is required with --proto oneios");
         Box::new(OneIosSource::connect(&sock, width, height, hz).expect("failed to connect to display.sock"))
     } else if proto.as_deref() == Some("idroid") {
-        let (src, sink) = idroid_proto::connect_idroid(idroid_addr, width, height, log_input, direct_drm);
+        let hw_cursor = direct_drm
+            && std::env::var("IDROID_DRM_HW_CURSOR").map(|v| v == "1").unwrap_or(false);
+        let (src, sink) = idroid_proto::connect_idroid(idroid_addr, width, height, log_input, hw_cursor);
         idroid_input_sink = Some(sink);
         Box::new(src)
     } else {
