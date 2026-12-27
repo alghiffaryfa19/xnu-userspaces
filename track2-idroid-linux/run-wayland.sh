@@ -299,7 +299,7 @@ case "$GPU_BACKEND" in
         --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
         --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
       )
-      if [ "${IDROID_RB_DISABLE_GPU:-0}" = "1" ]; then
+      if [ "${IDROID_RB_DISABLE_GPU:-1}" = "1" ]; then
         GPU_ARGS+=(--guest-env RB_DISABLE_GPU=1)
       fi
     else
@@ -435,13 +435,52 @@ if [ "$IS_MACOS" = "1" ] && [ -f "$ROOT_DIR/idroid-audio-mac-driver/Contents/Mac
 fi
 
 if [ "$IS_MACOS" = "1" ] && [ -f "$ROOT_DIR/idroid-dns-mac" ] && \
-   [ ! -f "$IDROID_ROOT/usr/libexec/idroid-dns" ]; then
+   [ ! -f "$IDROID_ROOT/System/Library/LaunchDaemons/dev.idroid.dns.plist" ]; then
   mkdir -p "$IDROID_ROOT/usr/libexec"
   cp -a "$ROOT_DIR/idroid-dns-mac" "$IDROID_ROOT/usr/libexec/idroid-dns"
   chmod 0755 "$IDROID_ROOT/usr/libexec/idroid-dns"
   if [ -x "$ROOT_DIR/work/runtime/bin/fwprep" ]; then
     "$ROOT_DIR/work/runtime/bin/fwprep" wifi -root "$IDROID_ROOT" || true
     "$ROOT_DIR/work/runtime/bin/fwprep" job -root "$IDROID_ROOT" || true
+  fi
+  # Fallback for newer macOS builds (e.g. 26C5035r) where fwprep job skips on unknown cache UUID
+  if [ ! -f "$IDROID_ROOT/System/Library/LaunchDaemons/dev.idroid.dns.plist" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$IDROID_ROOT" <<'PY' || true
+import pathlib, plistlib, sys
+root = pathlib.Path(sys.argv[1])
+cache_path = root / "System/Library/xpc/launchd.plist"
+sys_ld = root / "System/Library/LaunchDaemons"
+dns_plist = sys_ld / "dev.idroid.dns.plist"
+mdns_plist = sys_ld / "com.apple.mDNSResponder.plist"
+job = {
+    "Label": "dev.idroid.dns",
+    "ProgramArguments": ["/usr/libexec/idroid-dns"],
+    "UserName": "root",
+    "MachServices": {"com.apple.dnssd.service": True},
+    "RunAtLoad": True,
+    "KeepAlive": True,
+}
+if cache_path.exists():
+    cache_path.chmod(0o644)
+    doc = plistlib.loads(cache_path.read_bytes())
+    lds = doc.get("LaunchDaemons", {})
+    mdns_key = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+    dns_key = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
+    mdns = lds.get(mdns_key)
+    if isinstance(mdns, dict) and isinstance(mdns.get("MachServices"), dict):
+        mdns["MachServices"].pop("com.apple.dnssd.service", None)
+    lds[dns_key] = job
+    doc["LaunchDaemons"] = lds
+    cache_path.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+    cache_path.chmod(0o444)
+    sys_ld.mkdir(parents=True, exist_ok=True)
+    dns_plist.write_bytes(plistlib.dumps(job, fmt=plistlib.FMT_XML))
+    dns_plist.chmod(0o444)
+    if isinstance(mdns, dict) and mdns_plist.exists():
+        mdns_plist.chmod(0o644)
+        mdns_plist.write_bytes(plistlib.dumps(mdns, fmt=plistlib.FMT_XML))
+        mdns_plist.chmod(0o444)
+PY
   fi
 fi
 
