@@ -455,10 +455,10 @@ index 8ed2e97..6fa4d78 100644
    vm::reserve_all();
 diff --git a/kernel/msm_gpu.cpp b/kernel/msm_gpu.cpp
 new file mode 100644
-index 0000000..0064abd
+index 0000000..6d06082
 --- /dev/null
 +++ b/kernel/msm_gpu.cpp
-@@ -0,0 +1,1412 @@
+@@ -0,0 +1,1374 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Direct Linux drm/msm (/dev/dri/renderD128) backend for NativeAdrenoMetal.bundle.
 +// Answers NativeAdrenoMetal's IOKit DROIDVM_VIRTGPU_* tunnel (open type 0x4149)
@@ -1038,42 +1038,6 @@ index 0000000..0064abd
 +    cmds.push_back(c);
 +  }
 +
-+  // Scan IB PM4 command buffers for referenced imported-IOSurface IOVAs so we only pin
-+  // active IOSurfaces (cutting bos[] from ~350 down to ~30 with zero UCHE faults).
-+  uint64_t min_u_iova = UINT64_MAX, max_u_iova = 0;
-+  for (const auto& kv : g_bos) {
-+    const Bo& b = kv.second;
-+    if (b.user_address && b.iova) {
-+      if (b.iova < min_u_iova) min_u_iova = b.iova;
-+      if (b.iova + b.mapped_size > max_u_iova) max_u_iova = b.iova + b.mapped_size;
-+    }
-+  }
-+  std::vector<uint64_t> pm4_iovas;
-+  bool scanned_pm4 = false;
-+  if (min_u_iova < max_u_iova) {
-+    for (const auto& ib : ibs) {
-+      auto bit = g_bos.find(static_cast<uint32_t>(ib.handle));
-+      if (bit == g_bos.end() || !bit->second.guest_va) continue;
-+      const uint64_t off = (ib.iova >= bit->second.iova) ? (ib.iova - bit->second.iova) : 0ull;
-+      const uint64_t csz = ib.bytes;
-+      if (off + csz > bit->second.mapped_size || csz < 8) continue;
-+      scanned_pm4 = true;
-+      const uint8_t* cp = reinterpret_cast<const uint8_t*>(bit->second.guest_va + off);
-+      for (uint64_t o = 0; o + 8 <= csz; o += 4) {
-+        uint64_t v = rd_u64(cp + o);
-+        if (v >= min_u_iova && v < max_u_iova) pm4_iovas.push_back(v);
-+      }
-+    }
-+  }
-+  auto iova_in_pm4 = [&](const Bo& b) -> bool {
-+    if (!scanned_pm4) return true;
-+    const uint64_t lo = b.iova, hi = b.iova + b.mapped_size;
-+    for (uint64_t v : pm4_iovas) {
-+      if (v >= lo && v < hi) return true;
-+    }
-+    return false;
-+  };
-+
 +  const bool is_compositor = !g_display_surfaces.empty();
 +  for (auto& kv : g_bos) {
 +    const uint32_t h = kv.first;
@@ -1083,9 +1047,7 @@ index 0000000..0064abd
 +    if (b.user_address && b.shadow_ptr) {
 +      is_display_fb = (b.surface_id != 0) && (g_display_surfaces.count(b.surface_id) != 0);
 +      const bool in_access = !complete || access_read.count(h) || access_write.count(h);
-+      const bool referenced = in_access || is_display_fb || iova_in_pm4(b);
-+      if (!referenced) continue;
-+      if (in_access || is_display_fb || !complete) {
++      if (in_access || is_display_fb) {
 +        if (!is_display_fb && (!complete || access_read.count(h) || !access_write.count(h))) {
 +          bool need_upload = true;
 +          uint32_t cur_seed = 0;

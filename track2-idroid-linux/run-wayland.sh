@@ -299,7 +299,7 @@ case "$GPU_BACKEND" in
         --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
         --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
       )
-      if [ "${IDROID_RB_DISABLE_GPU:-1}" = "1" ]; then
+      if [ "${IDROID_RB_DISABLE_GPU:-0}" = "1" ]; then
         GPU_ARGS+=(--guest-env RB_DISABLE_GPU=1)
       fi
     else
