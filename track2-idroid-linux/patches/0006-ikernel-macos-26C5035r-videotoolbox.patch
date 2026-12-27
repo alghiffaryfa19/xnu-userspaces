@@ -1,18 +1,30 @@
 From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
-Subject: [PATCH] avc: add macOS 27 (26C5035r) dyld_shared_cache VideoToolbox target
+Subject: [PATCH] avc: add macOS 27 (26C5035r) VideoToolbox target and VTDecoderXPCService hook
 
-Adds cache_fingerprint (FNV-1a of UUID 8b1e17c672d6301791a4916022e3612e)
-and export addresses for VTRegisterVideoDecoderWithInfo, dlsym, and
-VTDecompressionSessionCreateWithOptions on macOS 27 build 26C5035r.
+1. Adds cache_fingerprint (FNV-1a of UUID 8b1e17c672d6301791a4916022e3612e)
+   and export addresses for VTRegisterVideoDecoderWithInfo, dlsym, and
+   VTDecompressionSessionCreateWithOptions on macOS 27 build 26C5035r.
+2. Include VTDecoderXPCService in avc::mac_codecs() so out-of-process macOS
+   VideoToolbox decoding (QuickTime, Safari, Electron) routes through the
+   Linux Qualcomm Iris VA-API hardware decoder bridge.
 ---
- kernel/avc.h | 1 +
- 1 file changed, 1 insertion(+)
+ kernel/avc.h | 3 +++
+ 1 file changed, 3 insertions(+)
 
 diff --git a/kernel/avc.h b/kernel/avc.h
 index 1111111..2222222 100644
 --- a/kernel/avc.h
 +++ b/kernel/avc.h
-@@ -83,6 +83,7 @@ struct Target {
+@@ -51,6 +51,8 @@ inline unsigned mac_codecs(const char* exe) {
+   // VideoToolbox selects a factory in the client before it creates a
+   // remote decoder. Keep the hook out of unrelated system processes.
+   if (path.ends_with(kMacWebKitGpuSuffix) ||
++      path.ends_with("/VideoToolbox.framework/Versions/A/XPCServices/"
++                     "VTDecoderXPCService.xpc/Contents/MacOS/VTDecoderXPCService") ||
+       path == "/System/Applications/QuickTime Player.app/Contents/MacOS/QuickTime Player" ||
+       path == "/System/Applications/Photos.app/Contents/MacOS/Photos" ||
+       path == "/System/Library/Frameworks/QuickLookUI.framework/Versions/A/XPCServices/"
+@@ -83,6 +85,7 @@ struct Target {
  inline constexpr Target kTargets[] = {
      {false, 0x8f9fb4f80a791a26ull, 0x18e93db08, 0x18046058c, 0x245fc5234, 0x246181c98, 0},
      {true, 0x26908b8edcb12448ull, 0x196e24f9c, 0x180461bcc, 0, 0, 0x196c23444},
