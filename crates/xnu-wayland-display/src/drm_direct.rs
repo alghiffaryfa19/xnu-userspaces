@@ -8,7 +8,7 @@ use crate::input_proto::{InputEvent, InputKind};
 use crate::wayland_app::{FrameSource, InputSink};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -339,6 +339,7 @@ unsafe fn drm_ioctl<T>(fd: RawFd, req: libc::Ioctl, arg: &mut T) -> Result<(), s
 }
 
 struct CachedFb {
+    dmabuf_fd: OwnedFd,
     gem_handle: u32,
     fb_id: u32,
     width: u32,
@@ -1054,6 +1055,7 @@ pub fn run_direct_drm(
                         if let Some(old) = fb_cache.insert(
                             df.surface_id,
                             CachedFb {
+                                dmabuf_fd: fd_owned,
                                 gem_handle: ph.handle,
                                 fb_id: cmd.fb_id,
                                 width: df.width,
@@ -1067,6 +1069,16 @@ pub fn run_direct_drm(
                     }
                 }
                 if let Some(cached) = fb_cache.get(&df.surface_id) {
+                    // Wait for Adreno GPU write fence on this DMA-BUF before DPU scanout,
+                    // preventing stale swapchain frames from flashing while GPU render is in flight.
+                    let mut pfd = libc::pollfd {
+                        fd: cached.dmabuf_fd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 50);
+                    }
                     let mut sp = DrmModeSetPlane {
                         plane_id: chosen_plane,
                         crtc_id: chosen_crtc,
