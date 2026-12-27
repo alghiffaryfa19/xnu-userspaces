@@ -311,9 +311,10 @@ jobs:
           * hard nice -20
           EOF
           cat > "$PKG/etc/sysctl.d/99-macos-perf.conf" <<'EOF'
-          # Keep hot macOS dyld_shared_cache & WindowServer pages in RAM
+          # Keep hot macOS dyld_shared_cache & WindowServer pages in RAM + optimize ZRAM
           vm.swappiness = 10
           vm.vfs_cache_pressure = 50
+          vm.page-cluster = 0
           EOF
           cat > "$PKG/etc/sudoers.d/xnu-macos-perf" <<'EOF'
           ALL ALL=(root) NOPASSWD: /usr/local/bin/macos-perf-tune
