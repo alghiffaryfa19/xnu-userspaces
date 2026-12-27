@@ -307,9 +307,13 @@ jobs:
           systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber.service 2>/dev/null || true
 
           CAGE_LOG="$XNU_DIR/work/idroid/session/cage.log"
+          REBOOT_MARKER="$XNU_DIR/work/idroid-mac/ikernel.reboot"
+          rm -f "$REBOOT_MARKER"
           echo "=== start-macos-userspace at $(date -Is) ===" > "$CAGE_LOG"
           export WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}"
           export WLR_DRM_NO_ATOMIC=1
+          export WLR_DRM_NO_MODIFIERS=1
+          export FD_MESA_DEBUG=noubwc
           export WLR_NO_HARDWARE_CURSORS=1
           export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
           export IDROID_GPU_BACKEND="${IDROID_GPU_BACKEND:-nativemetal}"
@@ -317,6 +321,19 @@ jobs:
           cage -s -- "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh" >> "$CAGE_LOG" 2>&1
           RC=$?
           echo "=== cage exited rc=$RC at $(date -Is) ===" >> "$CAGE_LOG"
+          if [ -f "$REBOOT_MARKER" ]; then
+            ACTION=$(tr -d ' \t\r\n' < "$REBOOT_MARKER" 2>/dev/null || true)
+            rm -f "$REBOOT_MARKER"
+            if [ "$ACTION" = "halt" ]; then
+              echo "macOS Shut Down requested -> powering off tablet..."
+              systemctl poweroff || sudo -n systemctl poweroff || true
+              exit 0
+            elif [ "$ACTION" = "restart" ]; then
+              echo "macOS Restart requested -> rebooting tablet..."
+              systemctl reboot || sudo -n systemctl reboot || true
+              exit 0
+            fi
+          fi
           if [ "$RC" -ne 0 ]; then
             echo "macOS/Cage keluar dengan kode $RC."
             echo "Log: /var/log/macos-userspace.log & $CAGE_LOG"

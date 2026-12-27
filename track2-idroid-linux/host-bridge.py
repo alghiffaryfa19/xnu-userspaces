@@ -309,6 +309,34 @@ def read_linux_wifi(iface: str):
                 seen_ssids[e_ssid_b] = (e_rssi, e_freq, e_ssid_b, e_bssid, e_sec)
         scan_entries = sorted(seen_ssids.values(), key=lambda x: x[0], reverse=True)[:32]
 
+        # Override with real-time kernel RSSI / link speed / frequency from wpa_cli signal_poll
+        if associated:
+            sp = run_cmd(["wpa_cli", "-i", iface, "signal_poll"], timeout=2)
+            if not sp:
+                sp = run_cmd(["sudo", "-n", "wpa_cli", "-i", iface, "signal_poll"], timeout=2)
+            for sline in sp.splitlines():
+                if sline.startswith("RSSI="):
+                    try:
+                        v = int(sline.split("=", 1)[1].strip())
+                        if -100 <= v <= -10:
+                            rssi = v
+                    except ValueError:
+                        pass
+                elif sline.startswith("LINKSPEED="):
+                    try:
+                        v = int(sline.split("=", 1)[1].strip())
+                        if v > 0:
+                            link_speed = v
+                    except ValueError:
+                        pass
+                elif sline.startswith("FREQUENCY="):
+                    try:
+                        v = int(sline.split("=", 1)[1].strip())
+                        if v > 2000:
+                            freq = v
+                    except ValueError:
+                        pass
+
     ipv4_addr, ipv4_mask, ipv4_gw = get_iface_ipv4(iface) if associated else (0, 0, 0)
 
     ssid_pad = ssid_b.ljust(32, b"\x00")
