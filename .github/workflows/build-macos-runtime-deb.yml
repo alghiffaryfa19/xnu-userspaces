@@ -292,14 +292,25 @@ jobs:
           }
 
           if [ "$MODE" = "boost" ]; then
-            # Adreno 740: raise min_freq 220 MHz -> 475 MHz (scales up to 680 MHz)
+            # Adreno 740: raise min_freq 220 MHz -> 475 MHz + faster 10ms devfreq ramp (scales up to 680 MHz)
             set_val "$GPU_DEV/min_freq" 475000000
+            set_val "$GPU_DEV/polling_interval" 10
             # SM8550 CPU clusters: raise min_freq slightly to avoid touch/scroll ramp-up lag
             set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 902400
             set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 1171200
             set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 1363200
+            # On 16K-page ARM64 kernels, THP is 32 MiB! Use madvise to avoid 32 MiB compaction stalls & bloat
+            set_val /sys/kernel/mm/transparent_hugepage/enabled madvise
+            set_val /sys/kernel/mm/transparent_hugepage/defrag defer+madvise
+            # UFS 4.0 low-latency I/O: bypass mq-deadline overhead & trim 2MB readahead -> 256KB for random dyld faults
+            for q in /sys/block/sd*/queue; do
+              [ -d "$q" ] || continue
+              set_val "$q/scheduler" none
+              set_val "$q/read_ahead_kb" 256
+            done
           elif [ "$MODE" = "restore" ]; then
             set_val "$GPU_DEV/min_freq" 220000000
+            set_val "$GPU_DEV/polling_interval" 50
             set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 307200
             set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 499200
             set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 595200
