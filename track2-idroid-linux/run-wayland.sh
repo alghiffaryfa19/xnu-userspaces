@@ -248,6 +248,9 @@ cleanup() {
   if [ -n "${AUDIO_PID:-}" ]; then
     kill -KILL "$AUDIO_PID" 2>/dev/null || true
   fi
+  if [ -n "${VIDEO_PID:-}" ]; then
+    kill -KILL "$VIDEO_PID" 2>/dev/null || true
+  fi
   if [ -n "${BRIDGE_PID:-}" ]; then
     kill -KILL "$BRIDGE_PID" 2>/dev/null || true
   fi
@@ -489,6 +492,15 @@ fi
 PANEL_SOCK="$IDROID_ROOT/../.ikernel-shm/panel.sock"
 mkdir -p "$(dirname "$PANEL_SOCK")"
 rm -f "$PANEL_SOCK" 2>/dev/null || true
+
+# Start Qualcomm Iris V4L2 / FFmpeg hardware video decoder bridge if ffmpeg is installed
+AVC_SOCK="$IDROID_ROOT/../avc.sock"
+rm -f "$AVC_SOCK" 2>/dev/null || true
+if [ "${IDROID_NO_VIDEO:-0}" != "1" ] && [ -f "$ROOT_DIR/track2-idroid-linux/video-bridge.py" ] && command -v ffmpeg >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT_DIR/track2-idroid-linux/video-bridge.py" "$AVC_SOCK" >> "$LOG_FILE" 2>&1 < /dev/null &
+  VIDEO_PID=$!
+  BRIDGE_ARGS+=(--avc-decoder --hevc-decoder)
+fi
 
 setsid "$IKERNEL" \
   --root "$IDROID_ROOT" \

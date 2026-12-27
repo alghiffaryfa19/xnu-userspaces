@@ -1,0 +1,22 @@
+From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
+Subject: [PATCH] avc: add macOS 27 (26C5035r) dyld_shared_cache VideoToolbox target
+
+Adds cache_fingerprint (FNV-1a of UUID 8b1e17c672d6301791a4916022e3612e)
+and export addresses for VTRegisterVideoDecoderWithInfo, dlsym, and
+VTDecompressionSessionCreateWithOptions on macOS 27 build 26C5035r.
+---
+ kernel/avc.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/kernel/avc.h b/kernel/avc.h
+index 1111111..2222222 100644
+--- a/kernel/avc.h
++++ b/kernel/avc.h
+@@ -83,6 +83,7 @@ struct Target {
+ inline constexpr Target kTargets[] = {
+     {false, 0x8f9fb4f80a791a26ull, 0x18e93db08, 0x18046058c, 0x245fc5234, 0x246181c98, 0},
+     {true, 0x26908b8edcb12448ull, 0x196e24f9c, 0x180461bcc, 0, 0, 0x196c23444},
++    {true, 0xd0c1dadc9a16911cull, 0x196ffa070, 0x180461bcc, 0, 0, 0x196df8444},
+ };
+ 
+ // Active target selected by signals.cpp once the release cache UUID and code ranges match.

@@ -71,6 +71,7 @@ jobs:
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0003-ikernel-nativemetal-direct-msm.patch"
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0004-fwprep-macos-backlight.patch"
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0005-macos-pro-promotion-120hz.patch"
+          git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0006-ikernel-macos-26C5035r-videotoolbox.patch"
 
           cmake -S idroid-src -B build-ikernel -DCMAKE_BUILD_TYPE=Release
           cmake --build build-ikernel --target ikernel -j"$(nproc)"
@@ -477,7 +478,7 @@ jobs:
           Priority: optional
           Architecture: arm64
           Maintainer: alghiffaryfa19
-          Depends: cage, foot, seatd, python3, libdrm2, libgbm1, libegl1, libwayland-client0, libxkbcommon0, pipewire, wireplumber, brightnessctl
+          Depends: cage, foot, seatd, python3, ffmpeg, libdrm2, libgbm1, libegl1, libwayland-client0, libxkbcommon0, pipewire, wireplumber, brightnessctl
           Description: Native macOS 27 Userspace Runtime for Linux ARM64 (Adreno 740)
            Prebuilt ikernel (Native 0x4147 ABI v2 + Zero-Copy DMA-BUF), fwprep,
            xnu-wayland-display, NativeAdrenoMetal-mac.bundle, and Cage boot launcher.
