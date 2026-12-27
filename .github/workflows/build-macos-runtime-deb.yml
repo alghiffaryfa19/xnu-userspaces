@@ -364,6 +364,7 @@ jobs:
           export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
           export IDROID_GPU_BACKEND="${IDROID_GPU_BACKEND:-nativemetal}"
           export IDROID_FULLSCREEN=1
+          export IDROID_DIRECT_DRM="${IDROID_DIRECT_DRM:-1}"
           if [ -x /usr/local/bin/macos-perf-tune ]; then
             sudo -n /usr/local/bin/macos-perf-tune boost 2>/dev/null || true
             trap 'sudo -n /usr/local/bin/macos-perf-tune restore 2>/dev/null || true' EXIT
@@ -413,12 +414,12 @@ jobs:
           echo "=========================================================="
           echo "   Xiaomi Pad 6S Pro (sheng) — Minimal Linux / macOS"
           echo "=========================================================="
-          echo "   [1] macOS 27 Userspace (NativeMetal + Cage)  [Default]"
+          echo "   [1] macOS 27 Userspace (Direct DRM/KMS, Zero Cage) [Default]"
           echo "   [2] Linux CLI Shell (Debian Trixie ARM64)"
           echo "   [3] First-Boot Setup / Install macOS"
           echo "   [4] Lihat Log Debug (last-run.log & cage.log)"
           echo "   [5] Reboot"
-          echo "   [6] macOS 27 Direct DRM/KMS (No Cage, Experimental)"
+          echo "   [6] macOS 27 Userspace (Cage/Wayland Fallback)"
           echo "=========================================================="
           printf "Pilih [1-6] (otomatis masuk macOS dalam 5 detik): "
 
@@ -455,9 +456,9 @@ jobs:
             5|r|R)
               sudo /sbin/reboot
               ;;
-            6|d|D)
-              echo "Memulai macOS 27 Userspace (Direct DRM/KMS, tanpa Cage)..."
-              export IDROID_DIRECT_DRM=1
+            6|c|C)
+              echo "Memulai macOS 27 Userspace (Cage/Wayland Fallback)..."
+              export IDROID_DIRECT_DRM=0
               exec /usr/local/bin/start-macos-userspace
               ;;
             *)
