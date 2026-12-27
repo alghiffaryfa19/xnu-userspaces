@@ -275,6 +275,49 @@ jobs:
           EOF
           chmod 0755 "$PKG/usr/local/bin/setup-macos-userspace"
 
+          # Helper to boost GPU/CPU min_freq during macOS session and restore on exit
+          cat > "$PKG/usr/local/bin/macos-perf-tune" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          MODE="${1:-boost}"
+          GPU_DEV="/sys/class/devfreq/3d00000.gpu"
+
+          set_val() {
+            [ -w "$1" ] && printf '%s\n' "$2" > "$1" 2>/dev/null || true
+          }
+
+          if [ "$MODE" = "boost" ]; then
+            # Adreno 740: raise min_freq 220 MHz -> 475 MHz (scales up to 680 MHz)
+            set_val "$GPU_DEV/min_freq" 475000000
+            # SM8550 CPU clusters: raise min_freq slightly to avoid touch/scroll ramp-up lag
+            set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 902400
+            set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 1171200
+            set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 1363200
+          elif [ "$MODE" = "restore" ]; then
+            set_val "$GPU_DEV/min_freq" 220000000
+            set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 307200
+            set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 499200
+            set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 595200
+          fi
+          EOF
+          chmod 0755 "$PKG/usr/local/bin/macos-perf-tune"
+
+          mkdir -p "$PKG/etc/security/limits.d" "$PKG/etc/sysctl.d" "$PKG/etc/sudoers.d"
+          cat > "$PKG/etc/security/limits.d/99-ikernel-qos.conf" <<'EOF'
+          # Allow ikernel Darwin QoS thread niceness & P-core scheduling
+          * soft nice -20
+          * hard nice -20
+          EOF
+          cat > "$PKG/etc/sysctl.d/99-macos-perf.conf" <<'EOF'
+          # Keep hot macOS dyld_shared_cache & WindowServer pages in RAM
+          vm.swappiness = 10
+          vm.vfs_cache_pressure = 50
+          EOF
+          cat > "$PKG/etc/sudoers.d/xnu-macos-perf" <<'EOF'
+          ALL ALL=(root) NOPASSWD: /usr/local/bin/macos-perf-tune
+          EOF
+          chmod 0440 "$PKG/etc/sudoers.d/xnu-macos-perf"
+
           # Launcher: fullscreen Cage Wayland -> macOS userspace
           cat > "$PKG/usr/local/bin/start-macos-userspace" <<'EOF'
           #!/usr/bin/env bash
@@ -318,6 +361,10 @@ jobs:
           export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
           export IDROID_GPU_BACKEND="${IDROID_GPU_BACKEND:-nativemetal}"
           export IDROID_FULLSCREEN=1
+          if [ -x /usr/local/bin/macos-perf-tune ]; then
+            sudo -n /usr/local/bin/macos-perf-tune boost 2>/dev/null || true
+            trap 'sudo -n /usr/local/bin/macos-perf-tune restore 2>/dev/null || true' EXIT
+          fi
           cage -s -- "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh" >> "$CAGE_LOG" 2>&1
           RC=$?
           echo "=== cage exited rc=$RC at $(date -Is) ===" >> "$CAGE_LOG"
@@ -423,6 +470,10 @@ jobs:
           ln -sfn /opt/xnu-userspaces/work/idroid/session/last-run.log /var/log/macos-userspace.log
           ln -sfn /opt/xnu-userspaces/work/idroid/session/cage.log /var/log/macos-cage.log
           ln -sfn /opt/xnu-userspaces/work/idroid/session/setup.log /var/log/macos-setup.log
+          if [ -f /etc/sysctl.d/99-macos-perf.conf ]; then
+            echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
+            echo 50 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+          fi
           EOF
           chmod 0755 "$PKG/DEBIAN/postinst"
 
