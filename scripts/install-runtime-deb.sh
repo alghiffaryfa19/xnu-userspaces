@@ -19,7 +19,7 @@ echo "[1/2] Mengunduh paket .deb terbaru..."
 curl -fL --progress-bar -o "$TMP_DEB" "$URL"
 
 echo "[2/2] Memasang paket via apt..."
-apt-get install -y --reinstall "$TMP_DEB"
+apt-get install -y --reinstall --allow-downgrades "$TMP_DEB"
 
 echo ""
 echo "✅ xnu-macos-runtime terbaru berhasil dipasang!"
