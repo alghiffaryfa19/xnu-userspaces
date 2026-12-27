@@ -2,6 +2,15 @@ name: Build NativeAdrenoMetal.bundle for macOS arm64e (Direct drm/msm)
 
 on:
   workflow_call:
+    inputs:
+      nativemetal_ref:
+        required: false
+        type: string
+        default: "fuxi/ycbcr-csc-turnip"
+      macos_runner:
+        required: false
+        type: string
+        default: "macos-15"
   workflow_dispatch:
     inputs:
       repository:
@@ -16,6 +25,15 @@ on:
         description: "Git ref/branch (fuxi/ycbcr-csc-turnip or main for UniXNU)"
         required: false
         default: "fuxi/ycbcr-csc-turnip"
+      macos_runner:
+        description: "macOS runner (macos-15 has much shorter queue than macos-26)"
+        required: false
+        type: choice
+        default: "macos-15"
+        options:
+          - macos-15
+          - macos-14
+          - macos-26
       macos_min_version:
         description: "Minimum macOS deployment target"
         required: false
@@ -24,7 +42,7 @@ on:
 jobs:
   build-bundle-macos:
     name: Build & link NativeAdrenoMetal.bundle (arm64e-apple-darwin)
-    runs-on: macos-26
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 90
 
     steps:

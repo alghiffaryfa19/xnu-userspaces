@@ -12,14 +12,31 @@ on:
         required: false
         type: boolean
         default: true
+      rebuild_nativemetal:
+        description: "Rebuild NativeAdrenoMetal-mac.bundle on macOS (false = Ubuntu-only, reuse existing bundle from runtime-latest)"
+        required: false
+        type: boolean
+        default: true
+      macos_runner:
+        description: "macOS runner when rebuild_nativemetal=true (macos-15 has shorter queue than macos-26)"
+        required: false
+        type: choice
+        default: "macos-15"
+        options:
+          - macos-15
+          - macos-14
+          - macos-26
 
 permissions:
   contents: write
 
 jobs:
   build-nativemetal-macos:
-    name: Build NativeAdrenoMetal-mac.bundle (arm64e, 0x4147 + OneiOS V2)
+    name: Build NativeAdrenoMetal-mac.bundle (arm64e, 0x4147)
+    if: ${{ inputs.rebuild_nativemetal != false }}
     uses: ./.github/workflows/build-nativemetal-bundle-macos.yml
+    with:
+      macos_runner: ${{ inputs.macos_runner || 'macos-15' }}
 
   build-linux-runtime:
     name: Build Linux ARM64 runtime (ikernel + fwprep + xnu-wayland-display)
@@ -79,6 +96,7 @@ jobs:
     name: Package xnu-macos-runtime_arm64.deb
     runs-on: ubuntu-24.04-arm
     needs: [build-nativemetal-macos, build-linux-runtime]
+    if: ${{ always() && needs.build-linux-runtime.result == 'success' && (needs.build-nativemetal-macos.result == 'success' || needs.build-nativemetal-macos.result == 'skipped') }}
     steps:
       - name: Checkout xnu-userspaces
         uses: actions/checkout@v4
@@ -89,11 +107,23 @@ jobs:
           name: linux-arm64-runtime
           path: stage-linux
 
-      - name: Download NativeAdrenoMetal-mac.bundle
+      - name: Download newly built NativeAdrenoMetal-mac.bundle
+        if: ${{ needs.build-nativemetal-macos.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: nativemetal-mac-bundle
           path: stage-nativemetal
+
+      - name: Reuse existing NativeAdrenoMetal-mac.bundle from runtime-latest (Ubuntu-only mode)
+        if: ${{ needs.build-nativemetal-macos.result == 'skipped' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p stage-nativemetal prev-deb
+          gh release download runtime-latest -p "xnu-macos-runtime_arm64.deb" -D prev-deb
+          dpkg-deb -x prev-deb/xnu-macos-runtime_arm64.deb prev-deb/extracted
+          cp -a prev-deb/extracted/opt/xnu-userspaces/nativemetal-mac-bundle/. stage-nativemetal/
+          ls -lh stage-nativemetal/Contents/MacOS/NativeAdrenoMetal
 
       - name: Build xnu-macos-runtime_arm64.deb
         run: |
@@ -247,6 +277,8 @@ jobs:
           CAGE_LOG="$XNU_DIR/work/idroid/session/cage.log"
           echo "=== start-macos-userspace at $(date -Is) ===" > "$CAGE_LOG"
           export WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}"
+          export WLR_NO_HARDWARE_CURSORS=1
+          export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
           export IDROID_GPU_BACKEND="${IDROID_GPU_BACKEND:-nativemetal}"
           export IDROID_FULLSCREEN=1
           cage -s -- "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh" >> "$CAGE_LOG" 2>&1
