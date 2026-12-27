@@ -368,8 +368,20 @@ jobs:
             sudo -n /usr/local/bin/macos-perf-tune boost 2>/dev/null || true
             trap 'sudo -n /usr/local/bin/macos-perf-tune restore 2>/dev/null || true' EXIT
           fi
-          cage -s -- "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh" >> "$CAGE_LOG" 2>&1
-          RC=$?
+          if [ "${IDROID_DIRECT_DRM:-0}" = "1" ]; then
+            echo "=== launching Direct DRM/KMS (no Cage) ===" >> "$CAGE_LOG"
+            "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh" >> "$CAGE_LOG" 2>&1
+            RC=$?
+            if [ "$RC" -ne 0 ] && [ ! -f "$REBOOT_MARKER" ]; then
+              echo "=== Direct DRM/KMS exited rc=$RC -> falling back to Cage ===" >> "$CAGE_LOG"
+              unset IDROID_DIRECT_DRM
+              cage -s -- "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh" >> "$CAGE_LOG" 2>&1
+              RC=$?
+            fi
+          else
+            cage -s -- "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh" >> "$CAGE_LOG" 2>&1
+            RC=$?
+          fi
           echo "=== cage exited rc=$RC at $(date -Is) ===" >> "$CAGE_LOG"
           if [ -f "$REBOOT_MARKER" ]; then
             ACTION=$(tr -d ' \t\r\n' < "$REBOOT_MARKER" 2>/dev/null || true)
@@ -406,8 +418,9 @@ jobs:
           echo "   [3] First-Boot Setup / Install macOS"
           echo "   [4] Lihat Log Debug (last-run.log & cage.log)"
           echo "   [5] Reboot"
+          echo "   [6] macOS 27 Direct DRM/KMS (No Cage, Experimental)"
           echo "=========================================================="
-          printf "Pilih [1/2/3/4/5] (otomatis masuk macOS dalam 5 detik): "
+          printf "Pilih [1-6] (otomatis masuk macOS dalam 5 detik): "
 
           CHOICE=""
           if read -r -t 5 -n 1 CHOICE; then
@@ -441,6 +454,11 @@ jobs:
               ;;
             5|r|R)
               sudo /sbin/reboot
+              ;;
+            6|d|D)
+              echo "Memulai macOS 27 Userspace (Direct DRM/KMS, tanpa Cage)..."
+              export IDROID_DIRECT_DRM=1
+              exec /usr/local/bin/start-macos-userspace
               ;;
             *)
               echo "Memulai macOS 27 Userspace (tanpa GNOME)..."

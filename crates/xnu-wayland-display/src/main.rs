@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+mod drm_direct;
 mod idroid_proto;
 mod input_proto;
 mod wayland_app;
@@ -207,6 +208,8 @@ fn main() {
     let mut buffer_scale = 1u32;
     let mut floating = false;
     let mut fullscreen = false;
+    let mut direct_drm = false;
+    let mut drm_card = String::from("/dev/dri/card0");
     let mut self_test = false;
     let mut proto: Option<String> = None;
     let mut socket_path: Option<PathBuf> = None;
@@ -221,6 +224,13 @@ fn main() {
             "--self-test-pattern" => self_test = true,
             "--fullscreen" => fullscreen = true,
             "--floating" => floating = true,
+            "--direct-drm" => direct_drm = true,
+            "--drm-card" => {
+                i += 1;
+                if let Some(c) = args.get(i) {
+                    drm_card = c.clone();
+                }
+            }
             "--log-input" => log_input = true,
             "--width" => {
                 i += 1;
@@ -315,6 +325,14 @@ fn main() {
     } else {
         None
     };
+
+    if direct_drm {
+        if let Err(e) = drm_direct::run_direct_drm(&drm_card, width, height, source, input_sink, max_seconds) {
+            eprintln!("xnu-wayland-display(direct-drm) error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let buf_w = win_width.map(|w| w * buffer_scale.max(1)).unwrap_or(width);
     let buf_h = win_height.map(|h| h * buffer_scale.max(1)).unwrap_or(height);

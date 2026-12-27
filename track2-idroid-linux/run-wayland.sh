@@ -502,7 +502,12 @@ setsid "$IKERNEL" \
 IK_PID=$!
 
 DISP_EXTRA_ARGS=()
-if [ "${IDROID_FULLSCREEN:-0}" != "1" ]; then
+if [ "${IDROID_DIRECT_DRM:-0}" = "1" ]; then
+  DISP_EXTRA_ARGS+=(--direct-drm)
+  if [ -n "${IDROID_DRM_CARD:-}" ]; then
+    DISP_EXTRA_ARGS+=(--drm-card "$IDROID_DRM_CARD")
+  fi
+elif [ "${IDROID_FULLSCREEN:-0}" != "1" ]; then
   DISP_EXTRA_ARGS+=(--floating)
 fi
 
