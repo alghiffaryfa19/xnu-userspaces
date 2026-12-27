@@ -811,7 +811,15 @@ def hardware_keys_loop():
     KEY_BRIGHTNESSDOWN = 224
     KEY_BRIGHTNESSUP = 225
 
-    target_names = ("pmic_pwrkey", "pmic_resin", "gpio-keys", "xiaomi keyboard")
+    target_names = (
+        "pmic_pwrkey",
+        "pmic_resin",
+        "gpio-keys",
+        "xiaomi",
+        "keyboard",
+        "consumer",
+        "nanosic",
+    )
     fds = {}
     for ev_path in sorted(glob.glob("/dev/input/event*")):
         ev_name = os.path.basename(ev_path)

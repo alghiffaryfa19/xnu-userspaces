@@ -297,6 +297,7 @@ case "$GPU_BACKEND" in
         --gpu-not cameracaptured
         --gpu-not iconservicesagent
         --gpu-not ControlCenter
+        --gpu-not Terminal
         --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
         --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
       )
