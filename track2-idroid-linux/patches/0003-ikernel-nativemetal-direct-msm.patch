@@ -458,7 +458,7 @@ new file mode 100644
 index 0000000..6d06082
 --- /dev/null
 +++ b/kernel/msm_gpu.cpp
-@@ -0,0 +1,1407 @@
+@@ -0,0 +1,1383 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Direct Linux drm/msm (/dev/dri/renderD128) backend for NativeAdrenoMetal.bundle.
 +// Answers NativeAdrenoMetal's IOKit DROIDVM_VIRTGPU_* tunnel (open type 0x4149)
@@ -534,7 +534,6 @@ index 0000000..6d06082
 +  uint64_t state_addr = 0;    // IOSurface state page VA (kStSeed at +0xc)
 +  uint32_t last_seed = 0;     // last uploaded IOSurface seed
 +  bool seed_valid = false;
-+  bool zero_copy_user = false; // user_address directly aliased to GEM BO via MAP_FIXED
 +  bool gpu_dirty = false;     // GPU rendered since last CPU flush
 +  int dmabuf_fd = -1;         // cached PRIME DMA-BUF fd
 +};
@@ -614,11 +613,6 @@ index 0000000..6d06082
 +    if (b.guest_va) {
 +      vm::release(b.guest_va, vm::round_up(b.mapped_size));
 +      b.guest_va = 0;
-+    }
-+    if (b.zero_copy_user && b.user_address) {
-+      mmap(reinterpret_cast<void*>(b.user_address), b.mapped_size, PROT_READ | PROT_WRITE,
-+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-+      b.zero_copy_user = false;
 +    }
 +    if (b.shadow_ptr && b.shadow_ptr != MAP_FAILED) {
 +      munmap(b.shadow_ptr, b.mapped_size);
@@ -723,16 +717,6 @@ index 0000000..6d06082
 +          bo.user_address = 0;
 +          bo.state_addr = 0;
 +          bo.seed_valid = false;
-+        } else if (bo.surface_id == 0 && (user_address & 0xFFFull) == 0 && size == alloc_size) {
-+          // Zero-copy alias: map GEM BO directly at guest user_address (eliminates per-submit memcpy + shadow RAM)
-+          void* aliased = mmap(reinterpret_cast<void*>(user_address), alloc_size,
-+                               PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
-+                               static_cast<off_t>(go.value));
-+          if (aliased == reinterpret_cast<void*>(user_address)) {
-+            bo.zero_copy_user = true;
-+            munmap(p, alloc_size);
-+            bo.shadow_ptr = nullptr;
-+          }
 +        }
 +      }
 +    }
@@ -1297,10 +1281,6 @@ index 0000000..6d06082
 +      Bo b = it->second;
 +      g_bos.erase(it);
 +      if (b.guest_va) vm::release(b.guest_va, vm::round_up(b.mapped_size));
-+      if (b.zero_copy_user && b.user_address) {
-+        mmap(reinterpret_cast<void*>(b.user_address), b.mapped_size, PROT_READ | PROT_WRITE,
-+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-+      }
 +      if (b.shadow_ptr && b.shadow_ptr != MAP_FAILED) munmap(b.shadow_ptr, b.mapped_size);
 +      if (b.dmabuf_fd >= 0) ::close(b.dmabuf_fd);
 +      if (g_drm_fd >= 0 && b.gem_handle) {
@@ -1802,10 +1782,6 @@ index 0000000..6d06082
 +      Bo b = it->second;
 +      g_bos.erase(it);
 +      if (b.guest_va) vm::release(b.guest_va, vm::round_up(b.mapped_size));
-+      if (b.zero_copy_user && b.user_address) {
-+        mmap(reinterpret_cast<void*>(b.user_address), b.mapped_size, PROT_READ | PROT_WRITE,
-+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-+      }
 +      if (b.shadow_ptr && b.shadow_ptr != MAP_FAILED) munmap(b.shadow_ptr, b.mapped_size);
 +      if (b.dmabuf_fd >= 0) ::close(b.dmabuf_fd);
 +      if (g_drm_fd >= 0 && b.gem_handle) {
