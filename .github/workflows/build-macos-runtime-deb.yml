@@ -186,6 +186,7 @@ jobs:
           install -m 0755 track2-idroid-linux/download-macos.py "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
           install -m 0755 track2-idroid-linux/host-bridge.py "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
           install -m 0755 track2-idroid-linux/audio-player.py "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
+          install -m 0755 track2-idroid-linux/video-bridge.py "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
 
           # First-boot setup script (download & prepare macOS ONLY — zero compiling!)
           cat > "$PKG/usr/local/bin/setup-macos-userspace" <<'EOF'
