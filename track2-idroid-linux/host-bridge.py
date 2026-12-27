@@ -401,7 +401,76 @@ def handle_wifi_cmd(iface: str, kind: int, arg: int, ssid: str, psk: str):
         subprocess.run(["nmcli", "dev", "disconnect", iface], capture_output=True, timeout=8)
 
 
-def wifi_loop(sock_path: str):
+_last_net_snap = None
+
+
+def publish_network_v4_dns(guest_root: str, iface: str):
+    """Publishes <guest_root>/../network-v4 and network-dns for ikernel PF_ROUTE & idroid-dns.
+
+    Without network-v4, idroid-dns sees router=0 and macOS configd IPMonitor marks Wi-Fi
+    with '!' / 'No Internet Connection' even though Safari works.
+    """
+    global _last_net_snap
+    if not guest_root:
+        return
+    home = os.path.abspath(os.path.join(guest_root, ".."))
+    addr_b = b"\x00\x00\x00\x00"
+    mask_b = b"\x00\x00\x00\x00"
+    gw_b = b"\x00\x00\x00\x00"
+    flags = 0
+    out = run_cmd(["ip", "-4", "-o", "addr", "show", "dev", iface])
+    m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", out)
+    if m:
+        net = ipaddress.IPv4Interface(f"{m.group(1)}/{m.group(2)}")
+        addr_b = net.ip.packed
+        mask_b = net.netmask.packed
+        rout = run_cmd(["ip", "-4", "route", "show", "default", "dev", iface])
+        mg = re.search(r"via\s+(\d+\.\d+\.\d+\.\d+)", rout)
+        if mg:
+            gw_b = ipaddress.IPv4Address(mg.group(1)).packed
+            flags = 1
+    v4_data = (addr_b + mask_b + gw_b + struct.pack(">I", flags)) if flags else b""
+
+    dns_lines = []
+    try:
+        with open("/etc/resolv.conf", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    ip_s = parts[1]
+                    if "." in ip_s and not ip_s.startswith("127."):
+                        dns_lines.append(ip_s)
+    except OSError:
+        pass
+    if flags and not dns_lines:
+        dns_lines = ["1.1.1.1", "8.8.8.8"]
+    dns_data = ("\n".join(dns_lines) + ("\n" if dns_lines else "")).encode("utf-8")
+
+    snap = (v4_data, dns_data)
+    if snap == _last_net_snap:
+        return
+    _last_net_snap = snap
+    for name, payload in (("network-v4", v4_data), ("network-dns", dns_data)):
+        target = os.path.join(home, name)
+        tmp = f"{target}.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(payload)
+            os.replace(tmp, target)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    if flags:
+        print(
+            f"host-bridge: published network-v4 ({ipaddress.IPv4Address(addr_b)} via "
+            f"{ipaddress.IPv4Address(gw_b)}) & network-dns ({','.join(dns_lines)})",
+            flush=True,
+        )
+
+
+def wifi_loop(sock_path: str, guest_root: str = ""):
     iface = detect_wifi_iface()
     announced = False
     while True:
@@ -439,6 +508,7 @@ def wifi_loop(sock_path: str):
                     if report_pkt != last_report:
                         s.sendall(report_pkt)
                         last_report = report_pkt
+                    publish_network_v4_dns(guest_root, iface)
                     next_poll = now + 3.0
 
                 rlist, _, _ = select.select([s], [], [], 0.2)
@@ -745,6 +815,15 @@ def brightness_and_hostctl_loop(guest_root: str):
                             ssid = parts[2]
                             psk = parts[3] if len(parts) >= 4 else ""
                             handle_wifi_cmd(iface, CMD_ASSOCIATE, 0, ssid, psk)
+                    elif cmd == "perf" and len(parts) >= 2:
+                        mode = parts[1].lower()
+                        if mode in ("eco", "balanced", "boost", "turbo", "restore"):
+                            subprocess.run(
+                                ["sudo", "-n", "/usr/local/bin/macos-perf-tune", mode],
+                                capture_output=True,
+                                timeout=5,
+                            )
+                            print(f"host-bridge: perf profile -> {mode}", flush=True)
                     elif cmd == "bt" and len(parts) >= 2:
                         sub = parts[1].lower()
                         if sub in ("on", "off"):
@@ -884,7 +963,7 @@ def main() -> int:
     batt_sock, wifi_sock = sys.argv[1], sys.argv[2]
     guest_root = sys.argv[3] if len(sys.argv) >= 4 else ""
     tb = threading.Thread(target=battery_loop, args=(batt_sock,), daemon=True)
-    tw = threading.Thread(target=wifi_loop, args=(wifi_sock,), daemon=True)
+    tw = threading.Thread(target=wifi_loop, args=(wifi_sock, guest_root), daemon=True)
     tk = threading.Thread(target=hardware_keys_loop, daemon=True)
     tb.start()
     tw.start()

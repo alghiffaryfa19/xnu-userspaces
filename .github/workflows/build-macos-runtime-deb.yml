@@ -280,7 +280,7 @@ jobs:
           EOF
           chmod 0755 "$PKG/usr/local/bin/setup-macos-userspace"
 
-          # Helper to boost GPU/CPU min_freq during macOS session and restore on exit
+          # Helper to tune GPU/CPU/THP/UFS performance profiles (eco | balanced/boost | turbo | restore)
           cat > "$PKG/usr/local/bin/macos-perf-tune" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -291,14 +291,7 @@ jobs:
             [ -w "$1" ] && printf '%s\n' "$2" > "$1" 2>/dev/null || true
           }
 
-          if [ "$MODE" = "boost" ]; then
-            # Adreno 740: raise min_freq 220 MHz -> 475 MHz + faster 10ms devfreq ramp (scales up to 680 MHz)
-            set_val "$GPU_DEV/min_freq" 475000000
-            set_val "$GPU_DEV/polling_interval" 10
-            # SM8550 CPU clusters: raise min_freq slightly to avoid touch/scroll ramp-up lag
-            set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 902400
-            set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 1171200
-            set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 1363200
+          tune_common_16k() {
             # On 16K-page ARM64 kernels, THP is 32 MiB! Use madvise to avoid 32 MiB compaction stalls & bloat
             set_val /sys/kernel/mm/transparent_hugepage/enabled madvise
             set_val /sys/kernel/mm/transparent_hugepage/defrag defer+madvise
@@ -308,13 +301,57 @@ jobs:
               set_val "$q/scheduler" none
               set_val "$q/read_ahead_kb" 256
             done
-          elif [ "$MODE" = "restore" ]; then
-            set_val "$GPU_DEV/min_freq" 220000000
-            set_val "$GPU_DEV/polling_interval" 50
-            set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 307200
-            set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 499200
-            set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 595200
-          fi
+          }
+
+          case "$MODE" in
+            eco)
+              set_val "$GPU_DEV/min_freq" 220000000
+              set_val "$GPU_DEV/max_freq" 475000000
+              set_val "$GPU_DEV/polling_interval" 50
+              set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 307200
+              set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 499200
+              set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 595200
+              for r in /sys/devices/system/cpu/cpufreq/policy*/schedutil/rate_limit_us; do
+                set_val "$r" 2000
+              done
+              tune_common_16k
+              ;;
+            boost|balanced)
+              set_val "$GPU_DEV/min_freq" 475000000
+              set_val "$GPU_DEV/max_freq" 680000000
+              set_val "$GPU_DEV/polling_interval" 10
+              set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 902400
+              set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 1171200
+              set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 1363200
+              for r in /sys/devices/system/cpu/cpufreq/policy*/schedutil/rate_limit_us; do
+                set_val "$r" 1000
+              done
+              tune_common_16k
+              ;;
+            turbo)
+              set_val "$GPU_DEV/min_freq" 680000000
+              set_val "$GPU_DEV/max_freq" 680000000
+              set_val "$GPU_DEV/polling_interval" 10
+              set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 1459200
+              set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 1920000
+              set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 2342400
+              for r in /sys/devices/system/cpu/cpufreq/policy*/schedutil/rate_limit_us; do
+                set_val "$r" 500
+              done
+              tune_common_16k
+              ;;
+            restore)
+              set_val "$GPU_DEV/min_freq" 220000000
+              set_val "$GPU_DEV/max_freq" 680000000
+              set_val "$GPU_DEV/polling_interval" 50
+              set_val /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 307200
+              set_val /sys/devices/system/cpu/cpufreq/policy3/scaling_min_freq 499200
+              set_val /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 595200
+              for r in /sys/devices/system/cpu/cpufreq/policy*/schedutil/rate_limit_us; do
+                set_val "$r" 1000
+              done
+              ;;
+          esac
           EOF
           chmod 0755 "$PKG/usr/local/bin/macos-perf-tune"
 
