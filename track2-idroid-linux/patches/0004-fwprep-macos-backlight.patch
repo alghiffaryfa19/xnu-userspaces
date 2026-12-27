@@ -1,13 +1,27 @@
 From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
-Subject: [PATCH] fwprep: attach AppleARMBacklight on Mac models for brightness slider
+Subject: [PATCH] fwprep: attach AppleARMBacklight on Mac models and keep corebrightnessd
 
-MacBookAir10,1 DeviceTree has a backlight node without iPad's
-milliAmps2DACTablePart1 property, so CoreBrightness ignored display
-brightness slider changes. Attach backlightService for Mac* models too.
+1. MacBookAir10,1 / MacBookPro18,3 DeviceTree has a backlight node without iPad's
+   milliAmps2DACTablePart1 property; attach backlightService for Mac* models too.
+2. Keep com.apple.corebrightnessd in macOS launchd.plist so Control Center and
+   System Settings expose the display brightness slider and drive AppleARMBacklight.
 ---
+ tools/fwprep/macos.go    | 1 -
  tools/fwprep/registry.go | 2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
+ 2 files changed, 1 insertion(+), 2 deletions(-)
 
+diff --git a/tools/fwprep/macos.go b/tools/fwprep/macos.go
+index 1111111..2222222 100644
+--- a/tools/fwprep/macos.go
++++ b/tools/fwprep/macos.go
+@@ -740,7 +740,6 @@ var macDropLaunchDaemons = map[string]bool{
+ 	"com.apple.IOMFB_bics_daemon":                true,
+ 	"com.apple.thermalmonitord":                  true,
+ 	"com.apple.peakpowermanagerd":                true,
+-	"com.apple.corebrightnessd":                  true,
+ 	"com.apple.corerepaird":                      true,
+ 	"com.apple.remoted":                          true,
+ 	"com.apple.CSCSupportd":                      true,
 diff --git a/tools/fwprep/registry.go b/tools/fwprep/registry.go
 index 1111111..2222222 100644
 --- a/tools/fwprep/registry.go
