@@ -490,6 +490,12 @@ fn open_evdev_devices() -> Vec<EvDev> {
             continue;
         };
 
+        // Grab evdev device exclusively so Linux TTY never interprets Ctrl+C / Ctrl+Z / Alt+Fn
+        // while macOS Direct DRM/KMS owns the screen (auto-released on exit).
+        unsafe {
+            let _ = libc::ioctl(fd, iow::<libc::c_int>(b'E', 0x90), 1 as libc::c_int);
+        }
+
         let mut abs_x = InputAbsInfo::default();
         let mut abs_y = InputAbsInfo::default();
         if kind == EvKind::Touchscreen {

@@ -422,8 +422,12 @@ jobs:
           fi
           if [ "${IDROID_DIRECT_DRM:-0}" = "1" ]; then
             echo "=== launching Direct DRM/KMS (no Cage) ===" >> "$CAGE_LOG"
+            # Disable TTY Ctrl+C / Ctrl+Z signal generation while macOS owns the display
+            stty -isig -echo 2>/dev/null || true
+            trap 'stty isig echo 2>/dev/null || true; sudo -n /usr/local/bin/macos-perf-tune restore 2>/dev/null || true' EXIT
             "$XNU_DIR/track2-idroid-linux/run-macos-wayland.sh" >> "$CAGE_LOG" 2>&1
             RC=$?
+            stty isig echo 2>/dev/null || true
             if [ "$RC" -ne 0 ] && [ ! -f "$REBOOT_MARKER" ]; then
               echo "=== Direct DRM/KMS exited rc=$RC -> falling back to Cage ===" >> "$CAGE_LOG"
               unset IDROID_DIRECT_DRM
