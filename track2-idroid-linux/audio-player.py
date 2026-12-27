@@ -20,7 +20,7 @@ MAGIC = 0x55414449  # 'IDAU'
 
 def player_cmd(rate: int, channels: int, bits: int) -> list[str]:
     fmt = {16: "s16", 24: "s24", 32: "s32"}.get(bits, "s16")
-    lat_ms = os.environ.get("IDROID_AUDIO_LATENCY_MS", "150")
+    lat_ms = os.environ.get("IDROID_AUDIO_LATENCY_MS", "200")
     if shutil.which("pw-cat"):
         return ["pw-cat", "--playback", "--raw", "--rate", str(rate), "--channels", str(channels),
                 "--format", fmt, "--latency", f"{lat_ms}ms", "-"]
@@ -41,6 +41,10 @@ def recv_exact(s: socket.socket, n: int) -> bytes:
 
 
 def main() -> int:
+    try:
+        os.nice(-10)
+    except OSError:
+        pass
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 27043
     announced = False
     while True:
@@ -58,7 +62,7 @@ def main() -> int:
             if not announced:
                 print(f"idroid-audio: {rate} Hz, {channels} ch, {bits} bit -> host speaker", flush=True)
                 announced = True
-            proc = subprocess.Popen(player_cmd(rate, channels, bits), stdin=subprocess.PIPE)
+            proc = subprocess.Popen(player_cmd(rate, channels, bits), stdin=subprocess.PIPE, bufsize=0)
             pcm_bytes = 0
             first_logged = False
             pcm_logged = False
