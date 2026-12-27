@@ -478,3 +478,22 @@ jobs:
           name: idroid-audio-mac-driver
           path: out-audio/iDroidAudio.driver
           retention-days: 14
+
+      - name: Build macOS idroid-dns daemon (arm64e SystemConfiguration/DNS bridge)
+        run: |
+          mkdir -p idroid-dns-src out-dns
+          curl -fsSL https://raw.githubusercontent.com/tiann/iDroid/1a7bdada05131e92e64c99215f5cbeb6381c6528/guest/dns/idroid-dns.c -o idroid-dns-src/idroid-dns.c
+          curl -fsSL https://raw.githubusercontent.com/tiann/iDroid/1a7bdada05131e92e64c99215f5cbeb6381c6528/guest/dns/idroid-dns.entitlements -o idroid-dns-src/idroid-dns.entitlements
+          xcrun -sdk macosx clang -arch arm64e -mmacosx-version-min=15.0 -O1 -Wall -fblocks \
+            -framework CoreFoundation -framework SystemConfiguration \
+            idroid-dns-src/idroid-dns.c \
+            -o out-dns/idroid-dns
+          codesign -f -s - --entitlements idroid-dns-src/idroid-dns.entitlements out-dns/idroid-dns
+          ls -lh out-dns/idroid-dns
+
+      - name: Upload idroid-dns-mac artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-dns-mac
+          path: out-dns/idroid-dns
+          retention-days: 14

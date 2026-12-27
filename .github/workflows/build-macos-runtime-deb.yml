@@ -121,17 +121,27 @@ jobs:
           name: idroid-audio-mac-driver
           path: stage-audio
 
+      - name: Download newly built idroid-dns-mac
+        if: ${{ needs.build-nativemetal-macos.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: idroid-dns-mac
+          path: stage-dns
+
       - name: Reuse existing NativeAdrenoMetal-mac.bundle & iDroidAudio.driver from runtime-latest (Ubuntu-only mode)
         if: ${{ needs.build-nativemetal-macos.result == 'skipped' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p stage-nativemetal stage-audio prev-deb
+          mkdir -p stage-nativemetal stage-audio stage-dns prev-deb
           gh release download runtime-latest -p "xnu-macos-runtime_arm64.deb" -D prev-deb
           dpkg-deb -x prev-deb/xnu-macos-runtime_arm64.deb prev-deb/extracted
           cp -a prev-deb/extracted/opt/xnu-userspaces/nativemetal-mac-bundle/. stage-nativemetal/
           if [ -d prev-deb/extracted/opt/xnu-userspaces/idroid-audio-mac-driver ]; then
             cp -a prev-deb/extracted/opt/xnu-userspaces/idroid-audio-mac-driver/. stage-audio/
+          fi
+          if [ -f prev-deb/extracted/opt/xnu-userspaces/idroid-dns-mac ]; then
+            cp -a prev-deb/extracted/opt/xnu-userspaces/idroid-dns-mac stage-dns/idroid-dns
           fi
           ls -lh stage-nativemetal/Contents/MacOS/NativeAdrenoMetal
 
@@ -160,6 +170,11 @@ jobs:
             mkdir -p "$PKG/opt/xnu-userspaces/idroid-audio-mac-driver"
             cp -a stage-audio/. "$PKG/opt/xnu-userspaces/idroid-audio-mac-driver/"
             chmod 0755 "$PKG/opt/xnu-userspaces/idroid-audio-mac-driver/Contents/MacOS/iDroidAudio"
+          fi
+
+          # Optional idroid-dns-mac (macOS SystemConfiguration IPv4 + DNS bridge for Safari / Network.framework)
+          if [ -f stage-dns/idroid-dns ]; then
+            install -m 0755 stage-dns/idroid-dns "$PKG/opt/xnu-userspaces/idroid-dns-mac"
           fi
 
           # Runtime scripts

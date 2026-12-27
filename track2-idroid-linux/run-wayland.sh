@@ -427,6 +427,24 @@ EOF
   BRIDGE_ARGS=(--battery-socket "$BATT_SOCK" --wifi-socket "$WIFI_SOCK")
 fi
 
+if [ "$IS_MACOS" = "1" ] && [ -f "$ROOT_DIR/idroid-audio-mac-driver/Contents/MacOS/iDroidAudio" ] && \
+   [ ! -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio" ]; then
+  mkdir -p "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL"
+  cp -a "$ROOT_DIR/idroid-audio-mac-driver" "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+  chmod 0755 "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio"
+fi
+
+if [ "$IS_MACOS" = "1" ] && [ -f "$ROOT_DIR/idroid-dns-mac" ] && \
+   [ ! -f "$IDROID_ROOT/usr/libexec/idroid-dns" ]; then
+  mkdir -p "$IDROID_ROOT/usr/libexec"
+  cp -a "$ROOT_DIR/idroid-dns-mac" "$IDROID_ROOT/usr/libexec/idroid-dns"
+  chmod 0755 "$IDROID_ROOT/usr/libexec/idroid-dns"
+  if [ -x "$ROOT_DIR/work/runtime/bin/fwprep" ]; then
+    "$ROOT_DIR/work/runtime/bin/fwprep" wifi -root "$IDROID_ROOT" || true
+    "$ROOT_DIR/work/runtime/bin/fwprep" job -root "$IDROID_ROOT" || true
+  fi
+fi
+
 PANEL_SOCK="$IDROID_ROOT/../.ikernel-shm/panel.sock"
 mkdir -p "$(dirname "$PANEL_SOCK")"
 rm -f "$PANEL_SOCK" 2>/dev/null || true
@@ -458,13 +476,6 @@ fi
   "${DISP_EXTRA_ARGS[@]}" \
   --hz "$REFRESH_HZ" >> "$LOG_FILE" 2>&1 < /dev/null &
 DISP_PID=$!
-
-if [ "$IS_MACOS" = "1" ] && [ -f "$ROOT_DIR/idroid-audio-mac-driver/Contents/MacOS/iDroidAudio" ] && \
-   [ ! -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio" ]; then
-  mkdir -p "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL"
-  cp -a "$ROOT_DIR/idroid-audio-mac-driver" "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
-  chmod 0755 "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio"
-fi
 
 if { [ -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ] || \
      [ -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio" ]; } && \
