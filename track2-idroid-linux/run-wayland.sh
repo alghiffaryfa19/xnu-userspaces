@@ -459,6 +459,13 @@ fi
   --hz "$REFRESH_HZ" >> "$LOG_FILE" 2>&1 < /dev/null &
 DISP_PID=$!
 
+if [ "$IS_MACOS" = "1" ] && [ -f "$ROOT_DIR/idroid-audio-mac-driver/Contents/MacOS/iDroidAudio" ] && \
+   [ ! -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio" ]; then
+  mkdir -p "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL"
+  cp -a "$ROOT_DIR/idroid-audio-mac-driver" "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+  chmod 0755 "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio"
+fi
+
 if { [ -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio" ] || \
      [ -f "$IDROID_ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio" ]; } && \
    command -v python3 >/dev/null 2>&1; then

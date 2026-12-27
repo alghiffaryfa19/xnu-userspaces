@@ -459,3 +459,22 @@ jobs:
           name: nativemetal-mac-bundle
           path: out-bundle/NativeAdrenoMetal-mac.bundle
           retention-days: 14
+
+      - name: Build macOS iDroidAudio.driver (arm64e CoreAudio HAL plugin)
+        run: |
+          mkdir -p idroid-audio-src out-audio/iDroidAudio.driver/Contents/MacOS
+          curl -fsSL https://raw.githubusercontent.com/tiann/iDroid/1a7bdada05131e92e64c99215f5cbeb6381c6528/guest/audio/idroid_audio.c -o idroid-audio-src/idroid_audio.c
+          curl -fsSL https://raw.githubusercontent.com/tiann/iDroid/1a7bdada05131e92e64c99215f5cbeb6381c6528/guest/audio/Info-mac.plist -o out-audio/iDroidAudio.driver/Contents/Info.plist
+          xcrun -sdk macosx clang -arch arm64e -mmacosx-version-min=15.0 -O1 -Wall -Wno-unused-parameter -bundle \
+            -framework CoreFoundation -framework CoreAudio \
+            idroid-audio-src/idroid_audio.c \
+            -o out-audio/iDroidAudio.driver/Contents/MacOS/iDroidAudio
+          codesign -f -s - out-audio/iDroidAudio.driver/Contents/MacOS/iDroidAudio
+          ls -lh out-audio/iDroidAudio.driver/Contents/MacOS/iDroidAudio
+
+      - name: Upload iDroidAudio.driver artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-audio-mac-driver
+          path: out-audio/iDroidAudio.driver
+          retention-days: 14

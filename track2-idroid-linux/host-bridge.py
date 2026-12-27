@@ -683,6 +683,16 @@ def brightness_and_hostctl_loop(guest_root: str):
                             set_linux_volume(int(parts[1]) / 100.0)
                         except ValueError:
                             pass
+                    elif cmd == "mute":
+                        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], capture_output=True, timeout=4)
+                    elif cmd == "sleep":
+                        toggle_screen_sleep(force_sleep=True)
+                    elif cmd == "wake":
+                        toggle_screen_sleep(force_sleep=False)
+                    elif cmd == "reboot":
+                        subprocess.run(["systemctl", "reboot"], capture_output=True, timeout=5)
+                    elif cmd == "poweroff":
+                        subprocess.run(["systemctl", "poweroff"], capture_output=True, timeout=5)
                     elif cmd == "wifi" and len(parts) >= 2:
                         sub = parts[1].lower()
                         if sub in ("on", "off"):
@@ -700,9 +710,123 @@ def brightness_and_hostctl_loop(guest_root: str):
                         if sub in ("on", "off"):
                             subprocess.run(["bluetoothctl", "power", sub], capture_output=True, timeout=5)
                             print(f"host-bridge: bluetooth -> {sub}", flush=True)
+                        elif sub == "scan":
+                            subprocess.run(["bluetoothctl", "--timeout", "8", "scan", "on"], capture_output=True, timeout=12)
+                            print("host-bridge: bluetooth scan done", flush=True)
+                        elif sub in ("pair", "connect", "disconnect", "trust") and len(parts) >= 3:
+                            mac = parts[2]
+                            subprocess.run(["bluetoothctl", sub, mac], capture_output=True, timeout=10)
+                            print(f"host-bridge: bluetooth {sub} {mac}", flush=True)
         except OSError:
             pass
         time.sleep(0.15)
+
+
+_screen_lock = threading.Lock()
+_screen_asleep = False
+_saved_brightness_pct = 70
+
+
+def get_linux_brightness_pct() -> int:
+    try:
+        r = subprocess.run(["brightnessctl", "-m"], capture_output=True, text=True, timeout=3)
+        if r.returncode == 0 and r.stdout:
+            # format: device,class,cur,pct%,max
+            fields = r.stdout.strip().splitlines()[0].split(",")
+            if len(fields) >= 4 and fields[3].endswith("%"):
+                return max(0, min(100, int(fields[3][:-1])))
+    except Exception:
+        pass
+    return 70
+
+
+def toggle_screen_sleep(force_sleep=None):
+    global _screen_asleep, _saved_brightness_pct
+    with _screen_lock:
+        target_sleep = (not _screen_asleep) if force_sleep is None else bool(force_sleep)
+        if target_sleep and not _screen_asleep:
+            cur = get_linux_brightness_pct()
+            if cur >= 5:
+                _saved_brightness_pct = cur
+            set_linux_brightness(0)
+            _screen_asleep = True
+            print(f"host-bridge: screen sleep (saved brightness={_saved_brightness_pct}%)", flush=True)
+        elif not target_sleep and _screen_asleep:
+            set_linux_brightness(max(10, _saved_brightness_pct))
+            _screen_asleep = False
+            print(f"host-bridge: screen wake (brightness={_saved_brightness_pct}%)", flush=True)
+
+
+def hardware_keys_loop():
+    """Monitors Linux evdev hardware buttons (Power, Volume Up/Down, Keyboard Media/Brightness keys).
+
+    Linux 64-bit struct input_event = <qqHHi (24 bytes): tv_sec, tv_usec, type, code, value.
+    EV_KEY = 1; value: 1 = press, 2 = repeat.
+    """
+    EV_KEY = 1
+    KEY_MUTE = 113
+    KEY_VOLUMEDOWN = 114
+    KEY_VOLUMEUP = 115
+    KEY_POWER = 116
+    KEY_BRIGHTNESSDOWN = 224
+    KEY_BRIGHTNESSUP = 225
+
+    target_names = ("pmic_pwrkey", "pmic_resin", "gpio-keys", "xiaomi keyboard")
+    fds = {}
+    for ev_path in sorted(glob.glob("/dev/input/event*")):
+        ev_name = os.path.basename(ev_path)
+        name_file = f"/sys/class/input/{ev_name}/device/name"
+        dev_name = read_sysfs(name_file).lower()
+        if any(t in dev_name for t in target_names):
+            try:
+                fd = os.open(ev_path, os.O_RDONLY | os.O_NONBLOCK)
+                fds[fd] = (ev_path, dev_name)
+            except OSError:
+                pass
+    if not fds:
+        return
+    print(
+        "host-bridge: hardware keys active on "
+        + ", ".join(f"{os.path.basename(p)}({n})" for p, n in fds.values()),
+        flush=True,
+    )
+    ev_fmt = "<qqHHi"
+    ev_sz = struct.calcsize(ev_fmt)
+    try:
+        while fds:
+            rlist, _, _ = select.select(list(fds.keys()), [], [], 2.0)
+            for fd in rlist:
+                try:
+                    data = os.read(fd, ev_sz * 32)
+                except OSError:
+                    os.close(fd)
+                    fds.pop(fd, None)
+                    continue
+                for off in range(0, len(data) - (len(data) % ev_sz), ev_sz):
+                    _, _, etype, code, val = struct.unpack_from(ev_fmt, data, off)
+                    if etype != EV_KEY or val not in (1, 2):
+                        continue
+                    if code == KEY_VOLUMEUP:
+                        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], capture_output=True, timeout=3)
+                        subprocess.run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"], capture_output=True, timeout=3)
+                    elif code == KEY_VOLUMEDOWN:
+                        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"], capture_output=True, timeout=3)
+                    elif code == KEY_MUTE and val == 1:
+                        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], capture_output=True, timeout=3)
+                    elif code == KEY_BRIGHTNESSUP:
+                        cur = get_linux_brightness_pct()
+                        set_linux_brightness(min(100, cur + 10))
+                    elif code == KEY_BRIGHTNESSDOWN:
+                        cur = get_linux_brightness_pct()
+                        set_linux_brightness(max(5, cur - 10))
+                    elif code == KEY_POWER and val == 1:
+                        toggle_screen_sleep()
+    finally:
+        for fd in list(fds.keys()):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def main() -> int:
@@ -713,8 +837,10 @@ def main() -> int:
     guest_root = sys.argv[3] if len(sys.argv) >= 4 else ""
     tb = threading.Thread(target=battery_loop, args=(batt_sock,), daemon=True)
     tw = threading.Thread(target=wifi_loop, args=(wifi_sock,), daemon=True)
+    tk = threading.Thread(target=hardware_keys_loop, daemon=True)
     tb.start()
     tw.start()
+    tk.start()
     if guest_root:
         vol_sock = os.path.abspath(os.path.join(guest_root, "..", "volume.sock"))
         threading.Thread(target=notify_loop, args=(guest_root,), daemon=True).start()

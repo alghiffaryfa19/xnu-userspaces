@@ -72,7 +72,7 @@ index 61100c2..1d4e7a1 100644
    if (!g_present) return kIOReturnUnsupported;
  
 diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
-index 1df18e7..144c4cf 100644
+index 1df18e7..83cc84c 100644
 --- a/kernel/hostlink.cpp
 +++ b/kernel/hostlink.cpp
 @@ -31,11 +31,14 @@
@@ -147,9 +147,9 @@ index 1df18e7..144c4cf 100644
  uint64_t now_us();
  
  // Reads the client's input until it closes the connection.
-@@ -391,6 +424,13 @@ void* touch_main(void* arg) {
-                          reinterpret_cast<const char*>(pkt));
-       skipped = true;
+@@ -385,6 +418,13 @@ void* touch_main(void* arg) {
+       pthread_mutex_unlock(&g_lock);
+       if (should_warm) start_panel_resume_warm();
        continue;
 +    } else if (magic == kZeroCopyMagic) {
 +      pthread_mutex_lock(&g_lock);
@@ -158,9 +158,9 @@ index 1df18e7..144c4cf 100644
 +      pthread_cond_broadcast(&g_cond);
 +      pthread_mutex_unlock(&g_lock);
 +      continue;
-     } else {
-       break;
-     }
+     } else if (link_magic(magic)) {
+       // A record of a newer client's. Said once a connection: a client that sends one sends many.
+       if (!skipped) logf("ikernel: panel link: skipping records this ikernel does not know (%.4s)",
 @@ -568,6 +608,11 @@ void panel_client_leave() {
  void* serve_client(void* arg) {
    PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};

@@ -114,15 +114,25 @@ jobs:
           name: nativemetal-mac-bundle
           path: stage-nativemetal
 
-      - name: Reuse existing NativeAdrenoMetal-mac.bundle from runtime-latest (Ubuntu-only mode)
+      - name: Download newly built iDroidAudio.driver
+        if: ${{ needs.build-nativemetal-macos.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: idroid-audio-mac-driver
+          path: stage-audio
+
+      - name: Reuse existing NativeAdrenoMetal-mac.bundle & iDroidAudio.driver from runtime-latest (Ubuntu-only mode)
         if: ${{ needs.build-nativemetal-macos.result == 'skipped' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p stage-nativemetal prev-deb
+          mkdir -p stage-nativemetal stage-audio prev-deb
           gh release download runtime-latest -p "xnu-macos-runtime_arm64.deb" -D prev-deb
           dpkg-deb -x prev-deb/xnu-macos-runtime_arm64.deb prev-deb/extracted
           cp -a prev-deb/extracted/opt/xnu-userspaces/nativemetal-mac-bundle/. stage-nativemetal/
+          if [ -d prev-deb/extracted/opt/xnu-userspaces/idroid-audio-mac-driver ]; then
+            cp -a prev-deb/extracted/opt/xnu-userspaces/idroid-audio-mac-driver/. stage-audio/
+          fi
           ls -lh stage-nativemetal/Contents/MacOS/NativeAdrenoMetal
 
       - name: Build xnu-macos-runtime_arm64.deb
@@ -144,6 +154,13 @@ jobs:
           # NativeAdrenoMetal-mac.bundle
           cp -a stage-nativemetal/. "$PKG/opt/xnu-userspaces/nativemetal-mac-bundle/"
           chmod 0755 "$PKG/opt/xnu-userspaces/nativemetal-mac-bundle/Contents/MacOS/NativeAdrenoMetal"
+
+          # Optional iDroidAudio.driver (macOS CoreAudio -> Linux PipeWire)
+          if [ -f stage-audio/Contents/MacOS/iDroidAudio ]; then
+            mkdir -p "$PKG/opt/xnu-userspaces/idroid-audio-mac-driver"
+            cp -a stage-audio/. "$PKG/opt/xnu-userspaces/idroid-audio-mac-driver/"
+            chmod 0755 "$PKG/opt/xnu-userspaces/idroid-audio-mac-driver/Contents/MacOS/iDroidAudio"
+          fi
 
           # Runtime scripts
           install -m 0755 track2-idroid-linux/run-wayland.sh "$PKG/opt/xnu-userspaces/track2-idroid-linux/"
@@ -277,6 +294,7 @@ jobs:
           CAGE_LOG="$XNU_DIR/work/idroid/session/cage.log"
           echo "=== start-macos-userspace at $(date -Is) ===" > "$CAGE_LOG"
           export WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}"
+          export WLR_DRM_NO_ATOMIC=1
           export WLR_NO_HARDWARE_CURSORS=1
           export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
           export IDROID_GPU_BACKEND="${IDROID_GPU_BACKEND:-nativemetal}"
