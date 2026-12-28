@@ -492,6 +492,95 @@ PY
   fi
 fi
 
+# Sync Linux IPv4 + DNS into macOS en0 (network-v4 + network-dns + fwprep wifi) so
+# configd/IPMonitor sets PrimaryService=en0, clearing the Wi-Fi '!' badge while keeping DNS working.
+if [ "$IS_MACOS" = "1" ] && command -v python3 >/dev/null 2>&1; then
+  python3 - "$IDROID_ROOT" <<'PY' || true
+import ipaddress, pathlib, re, socket, struct, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+home = root.parent
+out_addr = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True).stdout
+out_route = subprocess.run(["ip", "-4", "route", "show", "default"], capture_output=True, text=True).stdout
+gw_by_dev = {}
+for line in out_route.splitlines():
+    m = re.search(r"default via (\d+\.\d+\.\d+\.\d+) dev (\S+)", line)
+    if m and m.group(2) not in gw_by_dev:
+        gw_by_dev[m.group(2)] = m.group(1)
+records = bytearray()
+for line in out_addr.splitlines():
+    m = re.search(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", line)
+    if not m:
+        continue
+    dev, ip_s, pfx_s = m.group(1), m.group(2), int(m.group(3))
+    gw_s = gw_by_dev.get(dev)
+    if not gw_s:
+        continue
+    net = ipaddress.IPv4Interface(f"{ip_s}/{pfx_s}")
+    records += net.ip.packed + net.netmask.packed + ipaddress.IPv4Address(gw_s).packed + struct.pack("!I", 1)
+if records:
+    (home / "network-v4").write_bytes(bytes(records))
+dns_list = []
+try:
+    for line in pathlib.Path("/etc/resolv.conf").read_text().splitlines():
+        m = re.match(r"^\s*nameserver\s+(\d+\.\d+\.\d+\.\d+)", line)
+        if m:
+            ip = m.group(1)
+            if not ip.startswith("127.") and ip not in dns_list:
+                dns_list.append(ip)
+except OSError:
+    pass
+for fb in ("1.1.1.1", "8.8.8.8"):
+    if fb not in dns_list and len(dns_list) < 3:
+        dns_list.append(fb)
+if dns_list:
+    (home / "network-dns").write_text("\n".join(dns_list) + "\n")
+PY
+  if [ -x "$ROOT_DIR/work/runtime/bin/fwprep" ]; then
+    "$ROOT_DIR/work/runtime/bin/fwprep" wifi -root "$IDROID_ROOT" || true
+  fi
+fi
+
+# Auto-enable macOS sshd on port 2222 (requires ikernel 0007 B_chroot no-op patch)
+if [ "$IS_MACOS" = "1" ] && [ -x "$IDROID_ROOT/usr/sbin/sshd" ] && command -v python3 >/dev/null 2>&1; then
+  chmod 0600 "$IDROID_ROOT/private/etc/ssh"/ssh_host_*_key 2>/dev/null || true
+  if [ ! -f "$IDROID_ROOT/Library/LaunchDaemons/dev.idroid.sshd.plist" ]; then
+    python3 - "$IDROID_ROOT" <<'PY' || true
+import pathlib, plistlib, sys
+root = pathlib.Path(sys.argv[1])
+job = {
+    "Label": "dev.idroid.sshd",
+    "ProgramArguments": [
+        "/usr/sbin/sshd", "-D", "-p", "2222",
+        "-o", "UsePAM=no",
+        "-o", "PasswordAuthentication=yes",
+        "-o", "PermitRootLogin=yes",
+        "-o", "StrictModes=no",
+    ],
+    "UserName": "root",
+    "RunAtLoad": True,
+    "KeepAlive": {"SuccessfulExit": False},
+}
+ld = root / "Library/LaunchDaemons"
+ld.mkdir(parents=True, exist_ok=True)
+p = ld / "dev.idroid.sshd.plist"
+p.write_bytes(plistlib.dumps(job, fmt=plistlib.FMT_XML))
+p.chmod(0o644)
+cache_path = root / "System/Library/xpc/launchd.plist"
+if cache_path.exists():
+    cache_path.chmod(0o644)
+    doc = plistlib.loads(cache_path.read_bytes())
+    lds = doc.get("LaunchDaemons", {})
+    lds["/System/Library/LaunchDaemons/dev.idroid.sshd.plist"] = job
+    doc["LaunchDaemons"] = lds
+    cache_path.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+    cache_path.chmod(0o444)
+    sys_p = root / "System/Library/LaunchDaemons/dev.idroid.sshd.plist"
+    sys_p.write_bytes(plistlib.dumps(job, fmt=plistlib.FMT_XML))
+    sys_p.chmod(0o444)
+PY
+  fi
+fi
+
 PANEL_SOCK="$IDROID_ROOT/../.ikernel-shm/panel.sock"
 mkdir -p "$(dirname "$PANEL_SOCK")"
 rm -f "$PANEL_SOCK" 2>/dev/null || true
