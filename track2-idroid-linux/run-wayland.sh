@@ -573,6 +573,26 @@ if primary and prefs_path.exists():
                     dns["ServerAddresses"] = list(dns_list)
                     dns["dev.idroid.auto-dns"] = list(dns_list)
                     changed = True
+    # Also register Setup:/Network/Service/dev.idroid.en0/DNS so real host/public resolvers
+    # override idroid-dns's 127.0.0.1 State:/.../DNS for CLI tools (curl/git/brew) permanently.
+    if dns_list:
+        ns = doc.setdefault("NetworkServices", {})
+        want_idroid_svc = {
+            "DNS": {"ServerAddresses": list(dns_list)},
+            "Interface": {"DeviceName": "en0", "Hardware": "AirPort", "Type": "Ethernet", "UserDefinedName": "Wi-Fi"},
+            "UserDefinedName": "iDroid DNS",
+        }
+        if ns.get("dev.idroid.en0") != want_idroid_svc:
+            ns["dev.idroid.en0"] = want_idroid_svc
+            changed = True
+        cur_set = str(doc.get("CurrentSet") or "")
+        if cur_set.startswith("/Sets/"):
+            set_id = cur_set[len("/Sets/"):]
+            svc_links = (((doc.get("Sets") or {}).get(set_id) or {}).get("Network") or {}).setdefault("Service", {})
+            want_link = {"__LINK__": "/NetworkServices/dev.idroid.en0"}
+            if svc_links.get("dev.idroid.en0") != want_link:
+                svc_links["dev.idroid.en0"] = want_link
+                changed = True
     if changed:
         prefs_path.write_bytes(plistlib.dumps(doc, fmt=fmt))
 PY
