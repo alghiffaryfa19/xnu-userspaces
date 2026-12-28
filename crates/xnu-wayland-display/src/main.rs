@@ -299,7 +299,7 @@ fn main() {
         Box::new(OneIosSource::connect(&sock, width, height, hz).expect("failed to connect to display.sock"))
     } else if proto.as_deref() == Some("idroid") {
         let hw_cursor = direct_drm
-            && std::env::var("IDROID_DRM_HW_CURSOR").map(|v| v == "1").unwrap_or(false);
+            && std::env::var("IDROID_DRM_HW_CURSOR").map(|v| v != "0").unwrap_or(true);
         let (src, sink) = idroid_proto::connect_idroid(idroid_addr, width, height, log_input, hw_cursor);
         idroid_input_sink = Some(sink);
         Box::new(src)

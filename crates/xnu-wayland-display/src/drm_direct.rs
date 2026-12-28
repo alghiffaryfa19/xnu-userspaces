@@ -49,6 +49,8 @@ const fn iowr<T>(ty: u8, nr: u8) -> libc::Ioctl {
 
 const DRM_IOCTL_BASE: u8 = b'd';
 const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
 const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
 const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
@@ -207,6 +209,219 @@ struct DrmModeFbCmd2 {
 struct DrmGemClose {
     handle: u32,
     pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeObjGetProperties {
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_props: u32,
+    obj_id: u32,
+    obj_type: u32,
+}
+
+#[repr(C)]
+struct DrmModeGetProperty {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; 32],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+impl Default for DrmModeGetProperty {
+    fn default() -> Self {
+        Self {
+            values_ptr: 0,
+            enum_blob_ptr: 0,
+            prop_id: 0,
+            flags: 0,
+            name: [0; 32],
+            count_values: 0,
+            count_enum_blobs: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeAtomic {
+    flags: u32,
+    count_objs: u32,
+    objs_ptr: u64,
+    count_props_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    reserved: u64,
+    user_data: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PlaneProps {
+    plane_id: u32,
+    fb_id: u32,
+    crtc_id: u32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    crtc_x: u32,
+    crtc_y: u32,
+    crtc_w: u32,
+    crtc_h: u32,
+}
+
+impl PlaneProps {
+    fn is_complete(&self) -> bool {
+        self.fb_id != 0
+            && self.crtc_id != 0
+            && self.src_x != 0
+            && self.src_y != 0
+            && self.src_w != 0
+            && self.src_h != 0
+            && self.crtc_x != 0
+            && self.crtc_y != 0
+            && self.crtc_w != 0
+            && self.crtc_h != 0
+    }
+}
+
+fn query_plane_props(drm_fd: RawFd, plane_id: u32) -> Option<PlaneProps> {
+    let mut gp = DrmModeObjGetProperties {
+        obj_id: plane_id,
+        obj_type: DRM_MODE_OBJECT_PLANE,
+        ..Default::default()
+    };
+    unsafe { drm_ioctl(drm_fd, iowr::<DrmModeObjGetProperties>(DRM_IOCTL_BASE, 0xB9), &mut gp) }.ok()?;
+    if gp.count_props == 0 {
+        return None;
+    }
+    let mut ids = vec![0u32; gp.count_props as usize];
+    let mut vals = vec![0u64; gp.count_props as usize];
+    gp.props_ptr = ids.as_mut_ptr() as u64;
+    gp.prop_values_ptr = vals.as_mut_ptr() as u64;
+    unsafe { drm_ioctl(drm_fd, iowr::<DrmModeObjGetProperties>(DRM_IOCTL_BASE, 0xB9), &mut gp) }.ok()?;
+
+    let mut out = PlaneProps {
+        plane_id,
+        ..Default::default()
+    };
+    for &pid in &ids {
+        let mut p = DrmModeGetProperty {
+            prop_id: pid,
+            ..Default::default()
+        };
+        if unsafe { drm_ioctl(drm_fd, iowr::<DrmModeGetProperty>(DRM_IOCTL_BASE, 0xAA), &mut p) }.is_err() {
+            continue;
+        }
+        let end = p.name.iter().position(|&b| b == 0).unwrap_or(p.name.len());
+        match std::str::from_utf8(&p.name[..end]).unwrap_or("") {
+            "FB_ID" => out.fb_id = pid,
+            "CRTC_ID" => out.crtc_id = pid,
+            "SRC_X" => out.src_x = pid,
+            "SRC_Y" => out.src_y = pid,
+            "SRC_W" => out.src_w = pid,
+            "SRC_H" => out.src_h = pid,
+            "CRTC_X" => out.crtc_x = pid,
+            "CRTC_Y" => out.crtc_y = pid,
+            "CRTC_W" => out.crtc_w = pid,
+            "CRTC_H" => out.crtc_h = pid,
+            _ => {}
+        }
+    }
+    if out.is_complete() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PlaneRect {
+    crtc_id: u32,
+    fb_id: u32,
+    crtc_x: i32,
+    crtc_y: i32,
+    crtc_w: u32,
+    crtc_h: u32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+}
+
+fn push_plane_atomic(
+    pp: &PlaneProps,
+    r: &PlaneRect,
+    objs: &mut Vec<u32>,
+    counts: &mut Vec<u32>,
+    props: &mut Vec<u32>,
+    vals: &mut Vec<u64>,
+) {
+    objs.push(pp.plane_id);
+    if r.fb_id == 0 {
+        counts.push(2);
+        props.push(pp.fb_id);
+        vals.push(0);
+        props.push(pp.crtc_id);
+        vals.push(0);
+    } else {
+        counts.push(10);
+        props.push(pp.fb_id);
+        vals.push(r.fb_id as u64);
+        props.push(pp.crtc_id);
+        vals.push(r.crtc_id as u64);
+        props.push(pp.src_x);
+        vals.push(r.src_x as u64);
+        props.push(pp.src_y);
+        vals.push(r.src_y as u64);
+        props.push(pp.src_w);
+        vals.push(r.src_w as u64);
+        props.push(pp.src_h);
+        vals.push(r.src_h as u64);
+        props.push(pp.crtc_x);
+        vals.push(r.crtc_x as i64 as u64);
+        props.push(pp.crtc_y);
+        vals.push(r.crtc_y as i64 as u64);
+        props.push(pp.crtc_w);
+        vals.push(r.crtc_w as u64);
+        props.push(pp.crtc_h);
+        vals.push(r.crtc_h as u64);
+    }
+}
+
+fn atomic_commit_planes(
+    drm_fd: RawFd,
+    primary: Option<(&PlaneProps, &PlaneRect)>,
+    cursor: Option<(&PlaneProps, &PlaneRect)>,
+) -> Result<(), std::io::Error> {
+    let mut objs = Vec::with_capacity(2);
+    let mut counts = Vec::with_capacity(2);
+    let mut props = Vec::with_capacity(20);
+    let mut vals = Vec::with_capacity(20);
+    if let Some((pp, r)) = primary {
+        push_plane_atomic(pp, r, &mut objs, &mut counts, &mut props, &mut vals);
+    }
+    if let Some((cp, r)) = cursor {
+        push_plane_atomic(cp, r, &mut objs, &mut counts, &mut props, &mut vals);
+    }
+    if objs.is_empty() {
+        return Ok(());
+    }
+    let mut atom = DrmModeAtomic {
+        flags: 0,
+        count_objs: objs.len() as u32,
+        objs_ptr: objs.as_ptr() as u64,
+        count_props_ptr: counts.as_ptr() as u64,
+        props_ptr: props.as_ptr() as u64,
+        prop_values_ptr: vals.as_ptr() as u64,
+        reserved: 0,
+        user_data: 0,
+    };
+    unsafe { drm_ioctl(drm_fd, iowr::<DrmModeAtomic>(DRM_IOCTL_BASE, 0xBC), &mut atom) }
 }
 
 #[repr(C)]
@@ -752,15 +967,20 @@ pub fn run_direct_drm(
         .map_err(|e| format!("open {drm_card}: {e}"))?;
     let fd = file.as_raw_fd();
 
-    unsafe {
-        // Best-effort DRM master + universal planes
+    let atomic_cap_ok = unsafe {
+        // Best-effort DRM master + universal planes + atomic KMS (for flicker-free DPU multi-layer!)
         let _ = libc::ioctl(fd, io(DRM_IOCTL_BASE, 0x1e)); // DRM_IOCTL_SET_MASTER
         let mut cap = DrmSetClientCap {
             capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES,
             value: 1,
         };
         let _ = drm_ioctl(fd, iow::<DrmSetClientCap>(DRM_IOCTL_BASE, 0x0d), &mut cap);
-    }
+        let mut acap = DrmSetClientCap {
+            capability: DRM_CLIENT_CAP_ATOMIC,
+            value: 1,
+        };
+        drm_ioctl(fd, iow::<DrmSetClientCap>(DRM_IOCTL_BASE, 0x0d), &mut acap).is_ok()
+    };
 
     // 1. Discover connectors, CRTCs, encoders
     let mut res = DrmModeCardRes::default();
@@ -873,8 +1093,22 @@ pub fn run_direct_drm(
     if chosen_plane == 0 {
         return Err("no usable DRM plane found for CRTC".into());
     }
+    let primary_props = if atomic_cap_ok {
+        query_plane_props(fd, chosen_plane)
+    } else {
+        None
+    };
+    let cursor_props = if atomic_cap_ok && cursor_plane != 0 {
+        query_plane_props(fd, cursor_plane)
+    } else {
+        None
+    };
+    let mut use_atomic = primary_props.is_some();
     if cursor_plane != 0 {
-        eprintln!("xnu-wayland-display(direct-drm): DPU multi-layer hardware cursor plane={cursor_plane}");
+        eprintln!(
+            "xnu-wayland-display(direct-drm): DPU multi-layer hardware cursor plane={cursor_plane} (atomic={})",
+            use_atomic && cursor_props.is_some()
+        );
     }
 
     // 3. Create one-time black dumb FB so CRTC is active at native mode (3048x2032 @ 144Hz)
@@ -919,12 +1153,12 @@ pub fn run_direct_drm(
         spawn_evdev_thread(panel_w, panel_h, sink, stop.clone());
     }
 
-    // 4. Zero-copy DMA-BUF present loop directly onto hardware DPU plane + hardware cursor plane
+    // 4. Zero-copy DMA-BUF present loop directly onto hardware DPU plane + atomic multi-layer hardware cursor
     let want_ubwc = std::env::var("IDROID_DRM_UBWC").map(|v| v == "1").unwrap_or(false);
+    let disable_hw_cursor = std::env::var("IDROID_DRM_HW_CURSOR").map(|v| v == "0").unwrap_or(false);
     let mut fb_cache: HashMap<u32, CachedFb> = HashMap::new();
     let mut cursor_fb: Option<CursorDumbFb> = None;
-    let want_hw_cursor = std::env::var("IDROID_DRM_HW_CURSOR").map(|v| v == "1").unwrap_or(false);
-    let mut cursor_plane_ok = want_hw_cursor && cursor_plane != 0;
+    let mut cursor_plane_ok = !disable_hw_cursor && use_atomic && cursor_props.is_some();
     let mut last_seq = 0u32;
     let start = Instant::now();
     let mut first_ok = false;
@@ -937,14 +1171,14 @@ pub fn run_direct_drm(
         }
         let df_opt = source.wait_direct_frame(Duration::from_millis(50));
 
-        // Update DPU multi-layer hardware cursor plane (plane #2, 0ms GPU, 144Hz!)
+        // Prepare optional DPU multi-layer hardware cursor plane update (plane #2, 0ms GPU, 144Hz!)
+        let mut cursor_rect_update: Option<PlaneRect> = None;
+        let mut pending_old_cursor_fb: Option<CursorDumbFb> = None;
         if cursor_plane_ok {
             if let Some(cu) = source.poll_cursor_update() {
                 if let Some(rgba) = cu.rgba {
                     if let Some(new_fb) = create_cursor_fb(fd, cu.img_w, cu.img_h, &rgba) {
-                        if let Some(old) = cursor_fb.replace(new_fb) {
-                            destroy_cursor_fb(fd, old);
-                        }
+                        pending_old_cursor_fb = cursor_fb.replace(new_fb);
                     }
                 }
                 if cu.visible {
@@ -959,7 +1193,6 @@ pub fn run_direct_drm(
                         let dy = (cu.y as i64 * mh) / ph;
                         let dw = ((cw_raw * mw) / pw).max(1);
                         let dh = ((ch_raw * mh) / ph).max(1);
-                        // Clip to screen bounds so DPU SETPLANE never rejects edge positions
                         let x0 = dx.clamp(0, mw.saturating_sub(1));
                         let y0 = dy.clamp(0, mh.saturating_sub(1));
                         let x1 = (dx + dw).clamp(x0, mw);
@@ -971,40 +1204,39 @@ pub fn run_direct_drm(
                             let sy = (((y0 - dy) * cfb.height as i64) / dh).max(0) as u32;
                             let sw = ((vis_w as i64 * cfb.width as i64) / dw).clamp(1, cfb.width as i64 - sx as i64) as u32;
                             let sh = ((vis_h as i64 * cfb.height as i64) / dh).clamp(1, cfb.height as i64 - sy as i64) as u32;
-                            let mut sp = DrmModeSetPlane {
-                                plane_id: cursor_plane,
+                            cursor_rect_update = Some(PlaneRect {
                                 crtc_id: chosen_crtc,
                                 fb_id: cfb.fb_id,
-                                flags: 0,
                                 crtc_x: x0 as i32,
                                 crtc_y: y0 as i32,
                                 crtc_w: vis_w,
                                 crtc_h: vis_h,
                                 src_x: sx << 16,
                                 src_y: sy << 16,
-                                src_h: sh << 16,
                                 src_w: sw << 16,
-                            };
-                            if let Err(e) = unsafe {
-                                drm_ioctl(fd, iowr::<DrmModeSetPlane>(DRM_IOCTL_BASE, 0xB7), &mut sp)
-                            } {
-                                eprintln!("xnu-wayland-display(direct-drm): cursor plane {cursor_plane} disabled ({e})");
-                                cursor_plane_ok = false;
-                            }
+                                src_h: sh << 16,
+                            });
                         }
                     }
                 } else {
-                    let mut sp = DrmModeSetPlane {
-                        plane_id: cursor_plane,
+                    cursor_rect_update = Some(PlaneRect {
                         crtc_id: 0,
                         fb_id: 0,
-                        ..Default::default()
-                    };
-                    let _ = unsafe { drm_ioctl(fd, iowr::<DrmModeSetPlane>(DRM_IOCTL_BASE, 0xB7), &mut sp) };
+                        crtc_x: 0,
+                        crtc_y: 0,
+                        crtc_w: 0,
+                        crtc_h: 0,
+                        src_x: 0,
+                        src_y: 0,
+                        src_w: 0,
+                        src_h: 0,
+                    });
                 }
             }
         }
 
+        // Prepare optional primary DPU plane update
+        let mut primary_rect_update: Option<(u32, PlaneRect)> = None;
         if let Some(df) = df_opt {
             if df.seq != last_seq && df.is_dmabuf {
                 last_seq = df.seq;
@@ -1085,19 +1317,64 @@ pub fn run_direct_drm(
                     unsafe {
                         libc::poll(&mut pfd, 1, 50);
                     }
+                    primary_rect_update = Some((
+                        df.surface_id,
+                        PlaneRect {
+                            crtc_id: chosen_crtc,
+                            fb_id: cached.fb_id,
+                            crtc_x: 0,
+                            crtc_y: 0,
+                            crtc_w: chosen_mode.hdisplay as u32,
+                            crtc_h: chosen_mode.vdisplay as u32,
+                            src_x: 0,
+                            src_y: 0,
+                            src_w: cached.width << 16,
+                            src_h: cached.height << 16,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Commit primary + cursor planes in ONE SINGLE atomic DPU VSync transaction!
+        if primary_rect_update.is_some() || cursor_rect_update.is_some() {
+            if use_atomic {
+                let p_arg = primary_rect_update
+                    .as_ref()
+                    .and_then(|(_, r)| primary_props.as_ref().map(|pp| (pp, r)));
+                let c_arg = cursor_rect_update
+                    .as_ref()
+                    .and_then(|r| cursor_props.as_ref().map(|cp| (cp, r)));
+                if let Err(e) = atomic_commit_planes(fd, p_arg, c_arg) {
+                    eprintln!("xnu-wayland-display(direct-drm): ATOMIC commit failed ({e}) -> falling back to single-plane SETPLANE");
+                    use_atomic = false;
+                    cursor_plane_ok = false;
+                } else if !first_ok {
+                    if let Some((surf_id, ref pr)) = primary_rect_update {
+                        first_ok = true;
+                        eprintln!(
+                            "xnu-wayland-display(direct-drm): FIRST ATOMIC MULTI-LAYER DPU SCANOUT surf={} {}x{} -> {}x{} (cursor_plane={})",
+                            surf_id, pr.src_w >> 16, pr.src_h >> 16, chosen_mode.hdisplay, chosen_mode.vdisplay,
+                            if cursor_plane_ok { cursor_plane } else { 0 }
+                        );
+                    }
+                }
+            }
+            if !use_atomic {
+                if let Some((surf_id, ref pr)) = primary_rect_update {
                     let mut sp = DrmModeSetPlane {
                         plane_id: chosen_plane,
-                        crtc_id: chosen_crtc,
-                        fb_id: cached.fb_id,
+                        crtc_id: pr.crtc_id,
+                        fb_id: pr.fb_id,
                         flags: 0,
-                        crtc_x: 0,
-                        crtc_y: 0,
-                        crtc_w: chosen_mode.hdisplay as u32,
-                        crtc_h: chosen_mode.vdisplay as u32,
-                        src_x: 0,
-                        src_y: 0,
-                        src_w: cached.width << 16,
-                        src_h: cached.height << 16,
+                        crtc_x: pr.crtc_x,
+                        crtc_y: pr.crtc_y,
+                        crtc_w: pr.crtc_w,
+                        crtc_h: pr.crtc_h,
+                        src_x: pr.src_x,
+                        src_y: pr.src_y,
+                        src_w: pr.src_w,
+                        src_h: pr.src_h,
                     };
                     if let Err(e) = unsafe {
                         drm_ioctl(fd, iowr::<DrmModeSetPlane>(DRM_IOCTL_BASE, 0xB7), &mut sp)
@@ -1110,11 +1387,14 @@ pub fn run_direct_drm(
                         first_ok = true;
                         eprintln!(
                             "xnu-wayland-display(direct-drm): FIRST ZERO-COPY DPU SCANOUT surf={} {}x{} -> {}x{}",
-                            df.surface_id, cached.width, cached.height, chosen_mode.hdisplay, chosen_mode.vdisplay
+                            surf_id, pr.src_w >> 16, pr.src_h >> 16, chosen_mode.hdisplay, chosen_mode.vdisplay
                         );
                     }
                 }
             }
+        }
+        if let Some(old) = pending_old_cursor_fb.take() {
+            destroy_cursor_fb(fd, old);
         }
     }
 
