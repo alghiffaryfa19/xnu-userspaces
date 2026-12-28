@@ -886,6 +886,57 @@ def hardware_keys_loop():
                 pass
 
 
+def network_dns_lock_loop(guest_root: str):
+    """Holds F_WRLCK on <home>/network-dns.lock and keeps network-dns synced so ikernel's
+    NECP DNSAgent (used by Safari/WebKit/Network.framework) always trusts host DNS servers."""
+    import fcntl
+    home = os.path.abspath(os.path.join(guest_root, ".."))
+    lock_path = os.path.join(home, "network-dns.lock")
+    dns_path = os.path.join(home, "network-dns")
+    lock_fd = None
+    last_content = None
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.lockf(lock_fd, fcntl.LOCK_EX)
+        print(f"host-bridge: holding F_WRLCK on {lock_path}", flush=True)
+    except OSError as e:
+        print(f"host-bridge: failed to lock {lock_path}: {e}", flush=True)
+        return
+    try:
+        while True:
+            dns_list = []
+            try:
+                with open("/etc/resolv.conf", "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        m = re.match(r"^\s*nameserver\s+(\d+\.\d+\.\d+\.\d+)", line)
+                        if m:
+                            ip = m.group(1)
+                            if not ip.startswith("127.") and ip not in dns_list:
+                                dns_list.append(ip)
+            except OSError:
+                pass
+            for fb in ("1.1.1.1", "8.8.8.8"):
+                if fb not in dns_list and len(dns_list) < 3:
+                    dns_list.append(fb)
+            content = "\n".join(dns_list) + "\n"
+            if content != last_content:
+                try:
+                    tmp = dns_path + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(content)
+                    os.replace(tmp, dns_path)
+                    last_content = content
+                except OSError:
+                    pass
+            time.sleep(10.0)
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print(f"Usage: {sys.argv[0]} <battery.sock> <wifi.sock> [guest_root]", file=sys.stderr)
@@ -900,6 +951,7 @@ def main() -> int:
     tk.start()
     if guest_root:
         vol_sock = os.path.abspath(os.path.join(guest_root, "..", "volume.sock"))
+        threading.Thread(target=network_dns_lock_loop, args=(guest_root,), daemon=True).start()
         threading.Thread(target=notify_loop, args=(guest_root,), daemon=True).start()
         threading.Thread(target=volume_loop, args=(vol_sock,), daemon=True).start()
         threading.Thread(target=brightness_and_hostctl_loop, args=(guest_root,), daemon=True).start()
