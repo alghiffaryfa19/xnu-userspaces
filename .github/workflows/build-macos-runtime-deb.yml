@@ -355,7 +355,11 @@ jobs:
           EOF
           chmod 0755 "$PKG/usr/local/bin/macos-perf-tune"
 
-          mkdir -p "$PKG/etc/security/limits.d" "$PKG/etc/sysctl.d" "$PKG/etc/sudoers.d"
+          mkdir -p "$PKG/etc/security/limits.d" "$PKG/etc/sysctl.d" "$PKG/etc/sudoers.d" "$PKG/etc/udev/rules.d"
+          cat > "$PKG/etc/udev/rules.d/90-backlight-video.rules" <<'EOF'
+          # Allow users in the video group (xiaomi-sheng) to adjust panel brightness without root/logind
+          ACTION=="add", SUBSYSTEM=="backlight", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"
+          EOF
           cat > "$PKG/etc/security/limits.d/99-ikernel-qos.conf" <<'EOF'
           # Allow ikernel Darwin QoS thread niceness & P-core scheduling
           * soft nice -20
@@ -378,7 +382,27 @@ jobs:
           set -euo pipefail
 
           XNU_DIR="/opt/xnu-userspaces"
-          brightnessctl set 70% >/dev/null 2>&1 || true
+          brightnessctl -c backlight set 70% >/dev/null 2>&1 || true
+
+          # Optional quick resolution presets: --native (3048x2032 1:1) or --fast (2280x1520 DPU scale)
+          case "${1:-}" in
+            --native|3048)
+              export IDROID_WIDTH=3048
+              export IDROID_HEIGHT=2032
+              export IDROID_WIN_WIDTH=1524
+              export IDROID_WIN_HEIGHT=1016
+              export IDROID_PPI=294
+              shift
+              ;;
+            --fast|2280)
+              export IDROID_WIDTH=2280
+              export IDROID_HEIGHT=1520
+              export IDROID_WIN_WIDTH=1140
+              export IDROID_WIN_HEIGHT=760
+              export IDROID_PPI=227
+              shift
+              ;;
+          esac
 
           if [ ! -d "$XNU_DIR/work/idroid-mac/root/System" ]; then
             echo "============================================================"
@@ -463,20 +487,21 @@ jobs:
           # Boot selector menu directly on tty1 (fbcon works natively with physical keyboard; Cage only starts for macOS)
           cat > "$PKG/usr/local/bin/macos-boot-menu" <<'EOF'
           #!/usr/bin/env bash
-          brightnessctl set 70% >/dev/null 2>&1 || true
+          brightnessctl -c backlight set 70% >/dev/null 2>&1 || true
 
           clear || true
           echo "=========================================================="
           echo "   Xiaomi Pad 6S Pro (sheng) — Minimal Linux / macOS"
           echo "=========================================================="
-          echo "   [1] macOS 27 Userspace (Direct DRM/KMS, Zero Cage) [Default]"
-          echo "   [2] Linux CLI Shell (Debian Trixie ARM64)"
-          echo "   [3] First-Boot Setup / Install macOS"
-          echo "   [4] Lihat Log Debug (last-run.log & cage.log)"
-          echo "   [5] Reboot"
-          echo "   [6] macOS 27 Userspace (Cage/Wayland Fallback)"
+          echo "   [1] macOS 27 — Native 1:1 3048x2032 (Zero Seam) [Default]"
+          echo "   [2] macOS 27 — Performance 2280x1520 (Max FPS)"
+          echo "   [3] Linux CLI Shell (Debian Trixie ARM64)"
+          echo "   [4] First-Boot Setup / Install macOS"
+          echo "   [5] Lihat Log Debug (last-run.log & cage.log)"
+          echo "   [6] Reboot"
+          echo "   [7] macOS 27 — Cage/Wayland Fallback"
           echo "=========================================================="
-          printf "Pilih [1-6] (otomatis masuk macOS dalam 5 detik): "
+          printf "Pilih [1-7] (otomatis masuk macOS Native dalam 5 detik): "
 
           CHOICE=""
           if read -r -t 5 -n 1 CHOICE; then
@@ -487,19 +512,24 @@ jobs:
           fi
 
           case "${CHOICE:-1}" in
-            2|c|C)
+            2|f|F)
+              echo "Memulai macOS 27 Userspace (Performance 2280x1520, Direct DRM)..."
+              exec /usr/local/bin/start-macos-userspace --fast
+              ;;
+            3|c|C)
               echo "Masuk ke Linux CLI Shell."
-              echo "  Jalankan macOS : start-macos-userspace"
+              echo "  macOS Native   : start-macos-userspace --native"
+              echo "  macOS Fast FPS : start-macos-userspace --fast"
               echo "  Setup macOS    : setup-macos-userspace"
               echo "  Log ikernel    : /var/log/macos-userspace.log"
               echo "  Log Cage       : /var/log/macos-cage.log"
               echo "  Log Setup      : /var/log/macos-setup.log"
               exec /bin/bash -l
               ;;
-            3|s|S)
+            4|s|S)
               exec /usr/local/bin/setup-macos-userspace
               ;;
-            4|l|L)
+            5|l|L)
               echo "=== /var/log/macos-cage.log (tail -n 30) ==="
               tail -n 30 /var/log/macos-cage.log 2>/dev/null || echo "(belum ada)"
               echo "=== /var/log/macos-userspace.log (tail -n 50) ==="
@@ -508,17 +538,17 @@ jobs:
               read -r -p "Tekan Enter untuk masuk CLI shell..." _
               exec /bin/bash -l
               ;;
-            5|r|R)
+            6|r|R)
               sudo /sbin/reboot
               ;;
-            6|c|C)
+            7|w|W)
               echo "Memulai macOS 27 Userspace (Cage/Wayland Fallback)..."
               export IDROID_DIRECT_DRM=0
-              exec /usr/local/bin/start-macos-userspace
+              exec /usr/local/bin/start-macos-userspace --fast
               ;;
             *)
-              echo "Memulai macOS 27 Userspace (tanpa GNOME)..."
-              exec /usr/local/bin/start-macos-userspace
+              echo "Memulai macOS 27 Userspace (Native 1:1 3048x2032, Direct DRM)..."
+              exec /usr/local/bin/start-macos-userspace --native
               ;;
           esac
           EOF
@@ -551,6 +581,9 @@ jobs:
             echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
             echo 50 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
           fi
+          chgrp video /sys/class/backlight/*/brightness 2>/dev/null || true
+          chmod g+w /sys/class/backlight/*/brightness 2>/dev/null || true
+          udevadm control --reload-rules 2>/dev/null || true
           EOF
           chmod 0755 "$PKG/DEBIAN/postinst"
 
