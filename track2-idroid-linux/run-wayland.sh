@@ -602,6 +602,7 @@ fi
 if [ "$IS_MACOS" = "1" ] && [ -x "$ROOT_DIR/work/runtime/bin/fwprep" ] && \
    [ -f "$IDROID_ROOT/System/Library/Caches/idroid/registry.bin" ] && \
    ! grep -qa "AppleARMBacklight" "$IDROID_ROOT/System/Library/Caches/idroid/registry.bin" 2>/dev/null; then
+  rm -f "$IDROID_ROOT/System/Library/Caches/idroid/registry.version" 2>/dev/null || true
   "$ROOT_DIR/work/runtime/bin/fwprep" registry -root "$IDROID_ROOT" || true
 fi
 
