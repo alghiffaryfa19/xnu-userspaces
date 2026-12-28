@@ -492,11 +492,11 @@ PY
   fi
 fi
 
-# Sync Linux IPv4 + DNS into macOS en0 (network-v4 + network-dns + fwprep wifi) so
-# configd/IPMonitor sets PrimaryService=en0, clearing the Wi-Fi '!' badge while keeping DNS working.
+# Sync Linux IPv4 + DNS into macOS en0 (network-v4 + network-dns + SystemConfiguration/preferences.plist)
+# so configd/IPMonitor sets PrimaryService=en0, clearing the Wi-Fi '!' badge while keeping DNS working.
 if [ "$IS_MACOS" = "1" ] && command -v python3 >/dev/null 2>&1; then
   python3 - "$IDROID_ROOT" <<'PY' || true
-import ipaddress, pathlib, re, socket, struct, subprocess, sys
+import ipaddress, pathlib, plistlib, re, struct, subprocess, sys
 root = pathlib.Path(sys.argv[1])
 home = root.parent
 out_addr = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True).stdout
@@ -507,6 +507,7 @@ for line in out_route.splitlines():
     if m and m.group(2) not in gw_by_dev:
         gw_by_dev[m.group(2)] = m.group(1)
 records = bytearray()
+primary = None
 for line in out_addr.splitlines():
     m = re.search(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", line)
     if not m:
@@ -517,6 +518,8 @@ for line in out_addr.splitlines():
         continue
     net = ipaddress.IPv4Interface(f"{ip_s}/{pfx_s}")
     records += net.ip.packed + net.netmask.packed + ipaddress.IPv4Address(gw_s).packed + struct.pack("!I", 1)
+    if primary is None:
+        primary = (str(net.ip), str(net.netmask), gw_s)
 if records:
     (home / "network-v4").write_bytes(bytes(records))
 dns_list = []
@@ -534,16 +537,52 @@ for fb in ("1.1.1.1", "8.8.8.8"):
         dns_list.append(fb)
 if dns_list:
     (home / "network-dns").write_text("\n".join(dns_list) + "\n")
+
+prefs_path = root / "Library/Preferences/SystemConfiguration/preferences.plist"
+if primary and prefs_path.exists():
+    ip_s, mask_s, gw_s = primary
+    raw = prefs_path.read_bytes()
+    fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
+    doc = plistlib.loads(raw)
+    changed = False
+    for svc in (doc.get("NetworkServices") or {}).values():
+        if not isinstance(svc, dict):
+            continue
+        iface = svc.get("Interface") or {}
+        if iface.get("DeviceName") != "en0":
+            continue
+        ipv4 = svc.get("IPv4") or {}
+        method = ipv4.get("ConfigMethod", "")
+        if method == "DHCP" or (method == "Manual" and ipv4.get("dev.idroid.auto") is True):
+            want_ipv4 = {
+                "ConfigMethod": "Manual",
+                "Addresses": [ip_s],
+                "SubnetMasks": [mask_s],
+                "Router": gw_s,
+                "dev.idroid.auto": True,
+            }
+            if ipv4 != want_ipv4:
+                svc["IPv4"] = want_ipv4
+                changed = True
+            dns = svc.get("DNS")
+            if not isinstance(dns, dict):
+                dns = {}
+                svc["DNS"] = dns
+            if dns_list and (not dns.get("ServerAddresses") or dns.get("dev.idroid.auto-dns") == dns.get("ServerAddresses")):
+                if dns.get("ServerAddresses") != dns_list:
+                    dns["ServerAddresses"] = list(dns_list)
+                    dns["dev.idroid.auto-dns"] = list(dns_list)
+                    changed = True
+    if changed:
+        prefs_path.write_bytes(plistlib.dumps(doc, fmt=fmt))
 PY
-  if [ -x "$ROOT_DIR/work/runtime/bin/fwprep" ]; then
-    "$ROOT_DIR/work/runtime/bin/fwprep" wifi -root "$IDROID_ROOT" || true
-  fi
 fi
 
 # Auto-enable macOS sshd on port 2222 (requires ikernel 0007 B_chroot no-op patch)
 if [ "$IS_MACOS" = "1" ] && [ -x "$IDROID_ROOT/usr/sbin/sshd" ] && command -v python3 >/dev/null 2>&1; then
   chmod 0600 "$IDROID_ROOT/private/etc/ssh"/ssh_host_*_key 2>/dev/null || true
-  if [ ! -f "$IDROID_ROOT/Library/LaunchDaemons/dev.idroid.sshd.plist" ]; then
+  if [ ! -f "$IDROID_ROOT/Library/LaunchDaemons/dev.idroid.sshd.plist" ] || \
+     grep -q "UsePAM=no" "$IDROID_ROOT/Library/LaunchDaemons/dev.idroid.sshd.plist" 2>/dev/null; then
     python3 - "$IDROID_ROOT" <<'PY' || true
 import pathlib, plistlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -551,7 +590,8 @@ job = {
     "Label": "dev.idroid.sshd",
     "ProgramArguments": [
         "/usr/sbin/sshd", "-D", "-p", "2222",
-        "-o", "UsePAM=no",
+        "-o", "UsePAM=yes",
+        "-o", "KbdInteractiveAuthentication=yes",
         "-o", "PasswordAuthentication=yes",
         "-o", "PermitRootLogin=yes",
         "-o", "StrictModes=no",
