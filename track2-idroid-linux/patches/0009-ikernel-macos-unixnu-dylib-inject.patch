@@ -1,0 +1,58 @@
+From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
+Subject: [PATCH] ikernel: inject UniXNU Apple Services dylibs on macOS at exec time
+
+Injects UniXNU compatibility dylibs directly via guest_env() in kernel/proc.cpp
+(only when present in guest /usr/lib and no explicit DYLD_INSERT_LIBRARIES override):
+  - libunixnu_ids_compat.dylib -> identityservicesd
+  - libunixnu_music_bridge.dylib -> Music.app
+  - libunixnu_ios_auth_compat.dylib -> akd, cloudd, cdpd, apsd, appstoreagent,
+    appstored, amsaccountsd, itunesstored
+---
+ kernel/proc.cpp | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/kernel/proc.cpp b/kernel/proc.cpp
+index 1111111..2222222 100644
+--- a/kernel/proc.cpp
++++ b/kernel/proc.cpp
+@@ -703,6 +703,40 @@ int guest_env(const char* gpath, const char** out) {
+     if (path::resolve("/usr/libexec/idroid-sensors.dylib", true, host) == 0 && access(host, R_OK) == 0)
+       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib";
+   }
++  // UniXNU Apple Services compatibility dylibs on macOS (injected at exec so launchd/Info.plist
++  // stripping never drops them, only when staged in /usr/lib and no override is set).
++  if (identity::mac() && gpath) {
++    std::string_view gp(gpath);
++    const char* dylib = nullptr;
++    const char* env_entry = nullptr;
++    if (gp.ends_with("/identityservicesd")) {
++      dylib = "/usr/lib/libunixnu_ids_compat.dylib";
++      env_entry = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_ids_compat.dylib";
++    } else if (gp.ends_with("/Music.app/Contents/MacOS/Music")) {
++      dylib = "/usr/lib/libunixnu_music_bridge.dylib";
++      env_entry = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_music_bridge.dylib";
++    } else if (gp.ends_with("/akd") || gp.ends_with("/cloudd") || gp.ends_with("/cdpd") ||
++               gp.ends_with("/apsd") || gp.ends_with("/appstoreagent") ||
++               gp.ends_with("/appstored") || gp.ends_with("/amsaccountsd") ||
++               gp.ends_with("/itunesstored")) {
++      dylib = "/usr/lib/libunixnu_ios_auth_compat.dylib";
++      env_entry = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_ios_auth_compat.dylib";
++    }
++    if (dylib) {
++      bool has_insert = false;
++      for (int i = 0; i < n; ++i) {
++        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) {
++          has_insert = true;
++          break;
++        }
++      }
++      if (!has_insert) {
++        char host[path::kMax];
++        if (path::resolve(dylib, true, host) == 0 && access(host, R_OK) == 0)
++          out[n++] = env_entry;
++      }
++    }
++  }
+   return n;
+ }
+ 

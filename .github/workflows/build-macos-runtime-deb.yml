@@ -133,6 +133,7 @@ jobs:
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0006-ikernel-macos-26C5035r-videotoolbox.patch"
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0007-ikernel-bsd-chroot-noop.patch"
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0008-fwprep-macos-apple-services.patch"
+          git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0009-ikernel-macos-unixnu-dylib-inject.patch"
 
           cmake -S idroid-src -B build-ikernel -DCMAKE_BUILD_TYPE=Release
           cmake --build build-ikernel --target ikernel -j"$(nproc)"
