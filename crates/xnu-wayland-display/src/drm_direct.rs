@@ -597,12 +597,80 @@ const BTN_MIDDLE: u16 = 0x112;
 const BTN_TOUCH: u16 = 0x14a;
 const BTN_TOOL_FINGER: u16 = 0x145;
 
-// Hardware media/brightness keys intercepted here because EVIOCGRAB prevents host-bridge.py from seeing grabbed keyboards.
+// Hardware media/brightness/LED keys intercepted here because EVIOCGRAB prevents host-bridge.py & VT from seeing grabbed keyboards.
+const EV_LED: u16 = 0x11;
+const LED_CAPSL: u16 = 0x01;
+const KEY_CAPSLOCK: u16 = 58;
 const KEY_MUTE: u16 = 113;
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
 const KEY_BRIGHTNESSDOWN: u16 = 224;
 const KEY_BRIGHTNESSUP: u16 = 225;
+
+fn adjust_linux_brightness(delta_pct: i32) {
+    use std::process::{Command, Stdio};
+    let arg = if delta_pct >= 0 {
+        format!("{}%+", delta_pct)
+    } else {
+        format!("{}%-", -delta_pct)
+    };
+    let ok = Command::new("brightnessctl")
+        .args(["-c", "backlight", "-q", "set", &arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        return;
+    }
+    // Fallback: systemd-logind SetBrightness (works without root/video group on CLI/Direct-DRM!)
+    let Ok(entries) = std::fs::read_dir("/sys/class/backlight") else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let dir = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        let max_b: i64 = std::fs::read_to_string(dir.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let cur_b: i64 = std::fs::read_to_string(dir.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        if max_b <= 0 {
+            continue;
+        }
+        let step = ((max_b * (delta_pct.abs() as i64)) / 100).max(1);
+        let min_b = ((max_b * 5) / 100).max(1);
+        let next_b = if delta_pct >= 0 {
+            (cur_b + step).min(max_b)
+        } else {
+            (cur_b - step).max(min_b)
+        };
+        let _ = Command::new("gdbus")
+            .args([
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.login1",
+                "--object-path",
+                "/org/freedesktop/login1/session/auto",
+                "--method",
+                "org.freedesktop.login1.Session.SetBrightness",
+                "backlight",
+                &name,
+                &next_b.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        break;
+    }
+}
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -640,6 +708,7 @@ enum EvKind {
 struct EvDev {
     file: File,
     kind: EvKind,
+    caps_led: bool,
     abs_min_x: i32,
     abs_max_x: i32,
     abs_min_y: i32,
@@ -670,7 +739,12 @@ fn open_evdev_devices() -> Vec<EvDev> {
     paths.sort();
 
     for path in paths {
-        let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .or_else(|_| OpenOptions::new().read(true).open(&path))
+        else {
             continue;
         };
         let fd = file.as_raw_fd();
@@ -748,6 +822,7 @@ fn open_evdev_devices() -> Vec<EvDev> {
         out.push(EvDev {
             file,
             kind,
+            caps_led: false,
             abs_min_x: abs_x.minimum,
             abs_max_x: abs_x.maximum,
             abs_min_y: abs_y.minimum,
@@ -772,22 +847,8 @@ fn spawn_evdev_thread(panel_w: u32, panel_h: u32, input_sink: InputSink, stop: A
             use std::process::{Command, Stdio};
             while let Ok(code) = hwkey_rx.recv() {
                 match code {
-                    KEY_BRIGHTNESSUP => {
-                        let _ = Command::new("brightnessctl")
-                            .args(["set", "5%+"])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                    KEY_BRIGHTNESSDOWN => {
-                        let _ = Command::new("brightnessctl")
-                            .args(["set", "5%-"])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
+                    KEY_BRIGHTNESSUP => adjust_linux_brightness(10),
+                    KEY_BRIGHTNESSDOWN => adjust_linux_brightness(-10),
                     KEY_VOLUMEUP => {
                         let _ = Command::new("wpctl")
                             .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
@@ -864,6 +925,23 @@ fn spawn_evdev_thread(panel_w: u32, panel_h: u32, input_sink: InputSink, stop: A
                     match dev.kind {
                         EvKind::Keyboard => {
                             if ev.type_ == EV_KEY {
+                                if ev.code == KEY_CAPSLOCK && ev.value == 1 {
+                                    dev.caps_led = !dev.caps_led;
+                                    let led_ev = LinuxInputEvent {
+                                        tv_sec: 0,
+                                        tv_usec: 0,
+                                        type_: EV_LED,
+                                        code: LED_CAPSL,
+                                        value: if dev.caps_led { 1 } else { 0 },
+                                    };
+                                    unsafe {
+                                        let _ = libc::write(
+                                            dev.file.as_raw_fd(),
+                                            &led_ev as *const LinuxInputEvent as *const libc::c_void,
+                                            std::mem::size_of::<LinuxInputEvent>(),
+                                        );
+                                    }
+                                }
                                 if matches!(ev.value, 1 | 2)
                                     && matches!(
                                         ev.code,
