@@ -606,6 +606,126 @@ if [ "$IS_MACOS" = "1" ] && [ -x "$ROOT_DIR/work/runtime/bin/fwprep" ] && \
   "$ROOT_DIR/work/runtime/bin/fwprep" registry -root "$IDROID_ROOT" || true
 fi
 
+# Auto-stage UniXNU Apple Services suite (Apple ID / iCloud / Mac App Store / Apple Music / AirPlay):
+#   - libunixnu_ids_compat.dylib -> injected into identityservicesd (MessageProtection P-256/Kyber1024 + SEP-absent BAA)
+#   - libunixnu_music_bridge.dylib -> injected into Music.app (EME+MSE playback out-of-the-box + FairPlay bridge)
+#   - unixnu-corefp-helper -> optional native FairPlay daemon (/private/var/db/unixnu-corefp/lib/*.so)
+#   - re-enables cloudd, apsd, fairplaydeviceidentityd, AirPlayXPCHelper in launchd.plist
+if [ "$IS_MACOS" = "1" ] && [ -d "$ROOT_DIR/unixnu-apple-services" ] && command -v python3 >/dev/null 2>&1; then
+  mkdir -p "$IDROID_ROOT/usr/lib" "$IDROID_ROOT/private/var/ngpu/bin" "$IDROID_ROOT/private/var/db/unixnu-corefp/lib" "$IDROID_ROOT/Library/LaunchDaemons"
+  if [ -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_ids_compat.dylib" ]; then
+    cp -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_ids_compat.dylib" "$IDROID_ROOT/usr/lib/libunixnu_ids_compat.dylib"
+    chmod 0755 "$IDROID_ROOT/usr/lib/libunixnu_ids_compat.dylib"
+  fi
+  if [ -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_music_bridge.dylib" ]; then
+    cp -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_music_bridge.dylib" "$IDROID_ROOT/usr/lib/libunixnu_music_bridge.dylib"
+    chmod 0755 "$IDROID_ROOT/usr/lib/libunixnu_music_bridge.dylib"
+  fi
+  if [ -f "$ROOT_DIR/unixnu-apple-services/bin/unixnu-corefp-helper" ]; then
+    cp -f "$ROOT_DIR/unixnu-apple-services/bin/unixnu-corefp-helper" "$IDROID_ROOT/private/var/ngpu/bin/unixnu-corefp-helper"
+    chmod 0755 "$IDROID_ROOT/private/var/ngpu/bin/unixnu-corefp-helper"
+  fi
+  python3 - "$IDROID_ROOT" "$ROOT_DIR/unixnu-apple-services" <<'PY' || true
+import pathlib, plistlib, sys
+
+root = pathlib.Path(sys.argv[1])
+src = pathlib.Path(sys.argv[2])
+
+def append_dyld(env_dict, dylib_path):
+    cur = str(env_dict.get("DYLD_INSERT_LIBRARIES") or "").strip()
+    parts = [p for p in cur.split(":") if p]
+    if dylib_path not in parts:
+        parts.append(dylib_path)
+        env_dict["DYLD_INSERT_LIBRARIES"] = ":".join(parts)
+        return True
+    return False
+
+# 1. Inject MusicBridge into Music.app/Contents/Info.plist (LSEnvironment)
+for music_info in (
+    root / "System/Applications/Music.app/Contents/Info.plist",
+    root / "Applications/Music.app/Contents/Info.plist",
+):
+    if music_info.exists() and (root / "usr/lib/libunixnu_music_bridge.dylib").exists():
+        raw = music_info.read_bytes()
+        fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
+        doc = plistlib.loads(raw)
+        ls_env = doc.setdefault("LSEnvironment", {})
+        if isinstance(ls_env, dict) and append_dyld(ls_env, "/usr/lib/libunixnu_music_bridge.dylib"):
+            music_info.chmod(0o644)
+            music_info.write_bytes(plistlib.dumps(doc, fmt=fmt))
+
+# 2. Patch launchd.plist: register org.unixnu.corefp-helper, inject ids_compat into identityservicesd,
+#    and re-enable cloudd, apsd, fairplaydeviceidentityd, AirPlayXPCHelper if their plists exist.
+cache_path = root / "System/Library/xpc/launchd.plist"
+if cache_path.exists():
+    raw = cache_path.read_bytes()
+    doc = plistlib.loads(raw)
+    changed = False
+    lds = doc.setdefault("LaunchDaemons", {})
+    las = doc.setdefault("LaunchAgents", {})
+
+    # 2a. Register org.unixnu.corefp-helper
+    helper_plist_src = src / "daemons/org.unixnu.corefp-helper.plist"
+    if helper_plist_src.exists() and (root / "private/var/ngpu/bin/unixnu-corefp-helper").exists():
+        helper_job = plistlib.loads(helper_plist_src.read_bytes())
+        helper_key = "/System/Library/LaunchDaemons/org.unixnu.corefp-helper.plist"
+        if lds.get(helper_key) != helper_job:
+            lds[helper_key] = helper_job
+            changed = True
+        for dst in (
+            root / "Library/LaunchDaemons/org.unixnu.corefp-helper.plist",
+            root / "System/Library/LaunchDaemons/org.unixnu.corefp-helper.plist",
+        ):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(plistlib.dumps(helper_job, fmt=plistlib.FMT_XML))
+            dst.chmod(0o644)
+
+    # 2b. Inject libunixnu_ids_compat.dylib into identityservicesd
+    if (root / "usr/lib/libunixnu_ids_compat.dylib").exists():
+        for bucket in (lds, las):
+            for k, job in list(bucket.items()):
+                if isinstance(job, dict) and "identityservicesd" in k:
+                    env = job.setdefault("EnvironmentVariables", {})
+                    if isinstance(env, dict) and append_dyld(env, "/usr/lib/libunixnu_ids_compat.dylib"):
+                        changed = True
+        for plist_rel in (
+            "System/Library/LaunchAgents/com.apple.identityservicesd.plist",
+            "System/Library/LaunchDaemons/com.apple.identityservicesd.plist",
+        ):
+            p = root / plist_rel
+            if p.exists():
+                praw = p.read_bytes()
+                pfmt = plistlib.FMT_BINARY if praw.startswith(b"bplist") else plistlib.FMT_XML
+                pdoc = plistlib.loads(praw)
+                env = pdoc.setdefault("EnvironmentVariables", {})
+                if isinstance(env, dict) and append_dyld(env, "/usr/lib/libunixnu_ids_compat.dylib"):
+                    p.chmod(0o644)
+                    p.write_bytes(plistlib.dumps(pdoc, fmt=pfmt))
+
+    # 2c. Re-enable Apple Services daemons previously dropped by stock fwprep
+    for svc_name in (
+        "com.apple.cloudd.plist",
+        "com.apple.apsd.plist",
+        "com.apple.fairplaydeviceidentityd.plist",
+        "com.apple.AirPlayXPCHelper.plist",
+    ):
+        for folder, bucket in (("LaunchDaemons", lds), ("LaunchAgents", las)):
+            key = f"/System/Library/{folder}/{svc_name}"
+            p = root / f"System/Library/{folder}/{svc_name}"
+            if key not in bucket and p.exists():
+                try:
+                    bucket[key] = plistlib.loads(p.read_bytes())
+                    changed = True
+                except Exception:
+                    pass
+
+    if changed:
+        cache_path.chmod(0o644)
+        cache_path.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+        cache_path.chmod(0o444)
+PY
+fi
+
 # Auto-enable macOS sshd on port 2222 (requires ikernel 0007 B_chroot no-op patch)
 if [ "$IS_MACOS" = "1" ] && [ -x "$IDROID_ROOT/usr/sbin/sshd" ] && command -v python3 >/dev/null 2>&1; then
   chmod 0600 "$IDROID_ROOT/private/etc/ssh"/ssh_host_*_key 2>/dev/null || true

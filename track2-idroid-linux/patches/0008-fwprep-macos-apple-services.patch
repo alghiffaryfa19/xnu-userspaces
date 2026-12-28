@@ -1,0 +1,35 @@
+From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
+Subject: [PATCH] fwprep: keep Apple Services daemons (cloudd, apsd, fairplaydeviceidentityd, AirPlayXPCHelper) on macOS
+
+Re-enables iCloud (cloudd), Apple Push (apsd), FairPlay/Anisette
+(fairplaydeviceidentityd), and AirPlay (AirPlayXPCHelper) daemons on macOS so
+Apple ID, iCloud, Mac App Store, AirPlay, and Apple Music (with UniXNU
+ids-compat + music-bridge + corefp-helper) can operate.
+---
+ tools/fwprep/macos.go | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/tools/fwprep/macos.go b/tools/fwprep/macos.go
+index 1111111..2222222 100644
+--- a/tools/fwprep/macos.go
++++ b/tools/fwprep/macos.go
+@@ -728,9 +728,7 @@ var macDropLaunchDaemons = map[string]bool{
+ 	"com.apple.wifid":                            true,
+ 	"com.apple.wifiFirmwareLoader":               true,
+ 	"com.apple.bluetoothd":                       true,
+ 	"com.apple.CommCenter":                       true,
+-	"com.apple.cloudd":                           true,
+-	"com.apple.apsd":                             true,
+ 	"com.apple.backupd":                          true,
+ 	"com.apple.homed":                            true,
+ 	"com.apple.spotlightknowledged":              true,
+@@ -763,9 +761,7 @@ var macDropLaunchDaemons = map[string]bool{
+ 	"com.apple.postfix.master":                   true,
+ 	"com.apple.postfix.newaliases":               true,
+ 	"com.apple.findmymacd":                       true,
+-	"com.apple.fairplaydeviceidentityd":          true,
+ 	"com.apple.usbmuxd":                          true,
+-	"com.apple.AirPlayXPCHelper":                 true,
+ 	"com.apple.GameController.gamecontrollerd":   true,
+ 	"com.apple.gamepolicyd":                      true,
+ 	"com.apple.cmio.VDCAssistant":                true,
