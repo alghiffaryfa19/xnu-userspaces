@@ -303,8 +303,10 @@ case "$GPU_BACKEND" in
         --gpu-not Terminal
         --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
         --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
-        --guest-env NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC=1
       )
+      if [ "${IDROID_UBWC_GMEM_CLEAR:-0}" = "1" ]; then
+        GPU_ARGS+=(--guest-env NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC=1)
+      fi
       if [ "${IDROID_RB_DISABLE_GPU:-0}" = "1" ]; then
         GPU_ARGS+=(--guest-env RB_DISABLE_GPU=1)
       fi

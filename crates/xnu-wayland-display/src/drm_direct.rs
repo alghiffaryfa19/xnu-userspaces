@@ -597,6 +597,13 @@ const BTN_MIDDLE: u16 = 0x112;
 const BTN_TOUCH: u16 = 0x14a;
 const BTN_TOOL_FINGER: u16 = 0x145;
 
+// Hardware media/brightness keys intercepted here because EVIOCGRAB prevents host-bridge.py from seeing grabbed keyboards.
+const KEY_MUTE: u16 = 113;
+const KEY_VOLUMEDOWN: u16 = 114;
+const KEY_VOLUMEUP: u16 = 115;
+const KEY_BRIGHTNESSDOWN: u16 = 224;
+const KEY_BRIGHTNESSUP: u16 = 225;
+
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct InputAbsInfo {
@@ -760,6 +767,61 @@ fn open_evdev_devices() -> Vec<EvDev> {
 fn spawn_evdev_thread(panel_w: u32, panel_h: u32, input_sink: InputSink, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let mut devs = open_evdev_devices();
+        let (hwkey_tx, hwkey_rx) = std::sync::mpsc::sync_channel::<u16>(16);
+        std::thread::spawn(move || {
+            use std::process::{Command, Stdio};
+            while let Ok(code) = hwkey_rx.recv() {
+                match code {
+                    KEY_BRIGHTNESSUP => {
+                        let _ = Command::new("brightnessctl")
+                            .args(["set", "5%+"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    KEY_BRIGHTNESSDOWN => {
+                        let _ = Command::new("brightnessctl")
+                            .args(["set", "5%-"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    KEY_VOLUMEUP => {
+                        let _ = Command::new("wpctl")
+                            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        let _ = Command::new("wpctl")
+                            .args(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    KEY_VOLUMEDOWN => {
+                        let _ = Command::new("wpctl")
+                            .args(["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    KEY_MUTE => {
+                        let _ = Command::new("wpctl")
+                            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    _ => {}
+                }
+            }
+        });
         let mut px: f32 = (panel_w / 2) as f32;
         let mut py: f32 = (panel_h / 2) as f32;
         let ev_sz = std::mem::size_of::<LinuxInputEvent>();
@@ -802,6 +864,18 @@ fn spawn_evdev_thread(panel_w: u32, panel_h: u32, input_sink: InputSink, stop: A
                     match dev.kind {
                         EvKind::Keyboard => {
                             if ev.type_ == EV_KEY {
+                                if matches!(ev.value, 1 | 2)
+                                    && matches!(
+                                        ev.code,
+                                        KEY_BRIGHTNESSUP
+                                            | KEY_BRIGHTNESSDOWN
+                                            | KEY_VOLUMEUP
+                                            | KEY_VOLUMEDOWN
+                                            | KEY_MUTE
+                                    )
+                                {
+                                    let _ = hwkey_tx.try_send(ev.code);
+                                }
                                 sink(InputEvent {
                                     kind: InputKind::Key,
                                     flags: 0,
