@@ -23,7 +23,7 @@ MAGIC_AVC = 0x49415631   # 'IAV1'
 MAGIC_HEVC = 0x49485631  # 'IHV1'
 MAGIC_VP9 = 0x49565039   # 'IVP9'
 MAGIC_AV1 = 0x49414F31   # 'IAO1'
-ADMISSION_BYTE = bytes([0x80 | 1 | 2 | 8 | 16 | 64])  # AVC | HEVC | VP9 | AV1 | SURFACES
+ADMISSION_BYTE = bytes([0x80 | 1 | 2 | 8 | 16])  # AVC | HEVC | VP9 | AV1 (inline NV12; no surface FD mode)
 MAX_SAMPLE = 4 * 1024 * 1024
 
 
@@ -135,23 +135,47 @@ class FfmpegDecoder:
                 ]
                 self.decoder_name = "hevc"
         elif codec == "vp9":
-            cmd = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-fflags", "nobuffer", "-flags", "low_delay",
-                "-c:v", "vp9", "-f", "ivf", "-i", "pipe:0",
-                "-vf", f"scale={width}:{height},format=nv12",
-                "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
-            ]
-            self.decoder_name = "vp9"
+            if iris:
+                env["LIBVA_DRIVER_NAME"] = "v4l2"
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-hwaccel", "vaapi", "-hwaccel_device", "/dev/dri/renderD128",
+                    "-f", "ivf", "-i", "pipe:0",
+                    "-vf", f"scale={width}:{height},format=nv12",
+                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+                ]
+                self.decoder_name = "vp9_vaapi(iris)"
+            else:
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-c:v", "vp9", "-f", "ivf", "-i", "pipe:0",
+                    "-vf", f"scale={width}:{height},format=nv12",
+                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+                ]
+                self.decoder_name = "vp9"
         else:
-            cmd = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-fflags", "nobuffer", "-flags", "low_delay",
-                "-c:v", "libdav1d", "-f", "ivf", "-i", "pipe:0",
-                "-vf", f"scale={width}:{height},format=nv12",
-                "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
-            ]
-            self.decoder_name = "libdav1d"
+            if iris:
+                env["LIBVA_DRIVER_NAME"] = "v4l2"
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-hwaccel", "vaapi", "-hwaccel_device", "/dev/dri/renderD128",
+                    "-f", "ivf", "-i", "pipe:0",
+                    "-vf", f"scale={width}:{height},format=nv12",
+                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+                ]
+                self.decoder_name = "av1_vaapi(iris)"
+            else:
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-c:v", "libdav1d", "-f", "ivf", "-i", "pipe:0",
+                    "-vf", f"scale={width}:{height},format=nv12",
+                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+                ]
+                self.decoder_name = "libdav1d"
 
         p = subprocess.Popen(
             cmd,
