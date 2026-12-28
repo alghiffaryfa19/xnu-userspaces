@@ -1,20 +1,33 @@
 From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
-Subject: [PATCH] fwprep: attach AppleARMBacklight on Mac models and keep corebrightnessd
+Subject: [PATCH] fwprep: attach AppleARMBacklight in buildMacRegistryWithIdentity and keep corebrightnessd
 
-1. MacBookAir10,1 / MacBookPro18,3 DeviceTree has a backlight node without iPad's
-   milliAmps2DACTablePart1 property; attach backlightService for Mac* models too.
+1. buildMacRegistryWithIdentity() in tools/fwprep/macos.go never attached
+   backlightService(bl, id) to the DeviceTree backlight node, so macOS
+   Control Center / CoreBrightness had no AppleARMBacklight service.
 2. Keep com.apple.corebrightnessd in macOS launchd.plist so Control Center and
    System Settings expose the display brightness slider and drive AppleARMBacklight.
 ---
- tools/fwprep/macos.go    | 1 -
+ tools/fwprep/macos.go    | 6 +++++-
  tools/fwprep/registry.go | 2 +-
- 2 files changed, 1 insertion(+), 2 deletions(-)
+ 2 files changed, 6 insertions(+), 2 deletions(-)
 
 diff --git a/tools/fwprep/macos.go b/tools/fwprep/macos.go
 index 1111111..2222222 100644
 --- a/tools/fwprep/macos.go
 +++ b/tools/fwprep/macos.go
-@@ -740,7 +740,6 @@ var macDropLaunchDaemons = map[string]bool{
+@@ -511,6 +511,11 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
+ 		})
+ 	}
+ 
++	if bl := find(tree, "backlight"); bl != nil {
++		clampBacklightEDRHeadroom(&bl.props)
++		bl.children = append(bl.children, backlightService(bl, id))
++	}
++
+ 	platformSerial := "C02MAC00IDRD"
+ 	platformUUID := "6B0E3C9A-DAC0-4F2A-9C11-DAC000000001"
+ 	if devID != nil {
+@@ -740,7 +745,6 @@ var macDropLaunchDaemons = map[string]bool{
  	"com.apple.IOMFB_bics_daemon":                true,
  	"com.apple.thermalmonitord":                  true,
  	"com.apple.peakpowermanagerd":                true,

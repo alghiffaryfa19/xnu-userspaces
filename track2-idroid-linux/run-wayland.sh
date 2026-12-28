@@ -598,6 +598,13 @@ if primary and prefs_path.exists():
 PY
 fi
 
+# Auto-refresh macOS registry.bin once if AppleARMBacklight is missing (enables Control Center brightness slider)
+if [ "$IS_MACOS" = "1" ] && [ -x "$ROOT_DIR/work/runtime/bin/fwprep" ] && \
+   [ -f "$IDROID_ROOT/System/Library/Caches/idroid/registry.bin" ] && \
+   ! grep -qa "AppleARMBacklight" "$IDROID_ROOT/System/Library/Caches/idroid/registry.bin" 2>/dev/null; then
+  "$ROOT_DIR/work/runtime/bin/fwprep" registry -root "$IDROID_ROOT" || true
+fi
+
 # Auto-enable macOS sshd on port 2222 (requires ikernel 0007 B_chroot no-op patch)
 if [ "$IS_MACOS" = "1" ] && [ -x "$IDROID_ROOT/usr/sbin/sshd" ] && command -v python3 >/dev/null 2>&1; then
   chmod 0600 "$IDROID_ROOT/private/etc/ssh"/ssh_host_*_key 2>/dev/null || true
