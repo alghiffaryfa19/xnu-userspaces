@@ -692,22 +692,34 @@ if cache_path.exists():
                 dst.write_bytes(plistlib.dumps(d_job, fmt=plistlib.FMT_XML))
                 dst.chmod(0o644)
 
-    # 2b. Re-enable Apple Services daemons previously dropped by stock fwprep (before DYLD injection)
+    # 2b. Re-enable Apple Services daemons/agents previously dropped by stock fwprep
+    #     (fwprep moves dropped plists into LaunchDaemons.orig / LaunchAgents.orig)
     for svc_name in (
+        "com.apple.amsaccountsd.plist",
+        "com.apple.amsengagementd.plist",
         "com.apple.cloudd.plist",
         "com.apple.apsd.plist",
         "com.apple.fairplaydeviceidentityd.plist",
         "com.apple.AirPlayXPCHelper.plist",
     ):
-        for folder, bucket in (("LaunchDaemons", lds), ("LaunchAgents", las)):
+        for folder, orig_folder in (("LaunchDaemons", "LaunchDaemons.orig"), ("LaunchAgents", "LaunchAgents.orig")):
             key = f"/System/Library/{folder}/{svc_name}"
-            p = root / f"System/Library/{folder}/{svc_name}"
-            if key not in bucket and p.exists():
-                try:
-                    bucket[key] = plistlib.loads(p.read_bytes())
-                    changed = True
-                except Exception:
-                    pass
+            dst_p = root / f"System/Library/{folder}/{svc_name}"
+            orig_p = root / f"System/Library/{orig_folder}/{svc_name}"
+            src_p = dst_p if dst_p.exists() else orig_p
+            if src_p.exists():
+                if not dst_p.exists():
+                    try:
+                        dst_p.write_bytes(src_p.read_bytes())
+                        dst_p.chmod(0o444)
+                    except OSError:
+                        pass
+                if key not in lds:
+                    try:
+                        lds[key] = plistlib.loads(src_p.read_bytes())
+                        changed = True
+                    except Exception:
+                        pass
 
     # 2c. Inject libunixnu_ids_compat.dylib into identityservicesd
     if (root / "usr/lib/libunixnu_ids_compat.dylib").exists():
