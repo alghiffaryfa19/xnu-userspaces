@@ -1467,7 +1467,7 @@ pub fn run_direct_drm(
                         revents: 0,
                     };
                     unsafe {
-                        libc::poll(&mut pfd, 1, 50);
+                        libc::poll(&mut pfd, 1, 200);
                     }
                     primary_rect_update = Some((
                         df.surface_id,
