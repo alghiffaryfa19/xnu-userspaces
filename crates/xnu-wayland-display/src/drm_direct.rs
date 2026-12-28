@@ -1389,6 +1389,7 @@ pub fn run_direct_drm(
 
         // Prepare optional primary DPU plane update
         let mut primary_rect_update: Option<(u32, PlaneRect)> = None;
+        let mut pending_old_primary_fb: Option<CachedFb> = None;
         if let Some(df) = df_opt {
             if df.seq != last_seq && df.is_dmabuf {
                 last_seq = df.seq;
@@ -1442,7 +1443,7 @@ pub fn run_direct_drm(
                             eprintln!("xnu-wayland-display(direct-drm): ADDFB2 failed: {e}");
                             continue;
                         }
-                        if let Some(old) = fb_cache.insert(
+                        pending_old_primary_fb = fb_cache.insert(
                             df.surface_id,
                             CachedFb {
                                 dmabuf_fd: fd_owned,
@@ -1453,9 +1454,7 @@ pub fn run_direct_drm(
                                 stride: df.stride,
                                 offset: df.offset,
                             },
-                        ) {
-                            destroy_fb(fd, old);
-                        }
+                        );
                     }
                 }
                 if let Some(cached) = fb_cache.get(&df.surface_id) {
@@ -1547,6 +1546,9 @@ pub fn run_direct_drm(
         }
         if let Some(old) = pending_old_cursor_fb.take() {
             destroy_cursor_fb(fd, old);
+        }
+        if let Some(old) = pending_old_primary_fb.take() {
+            destroy_fb(fd, old);
         }
     }
 
