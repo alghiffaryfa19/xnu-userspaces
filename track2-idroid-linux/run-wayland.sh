@@ -612,7 +612,7 @@ fi
 #   - unixnu-corefp-helper -> optional native FairPlay daemon (/private/var/db/unixnu-corefp/lib/*.so)
 #   - re-enables cloudd, apsd, fairplaydeviceidentityd, AirPlayXPCHelper in launchd.plist
 if [ "$IS_MACOS" = "1" ] && [ -d "$ROOT_DIR/unixnu-apple-services" ] && command -v python3 >/dev/null 2>&1; then
-  mkdir -p "$IDROID_ROOT/usr/lib" "$IDROID_ROOT/private/var/ngpu/bin" "$IDROID_ROOT/private/var/db/unixnu-corefp/lib" "$IDROID_ROOT/Library/LaunchDaemons"
+  mkdir -p "$IDROID_ROOT/usr/lib" "$IDROID_ROOT/usr/libexec" "$IDROID_ROOT/private/var/ngpu/bin" "$IDROID_ROOT/private/var/db/unixnu-corefp/lib" "$IDROID_ROOT/private/var/db/unixnu-auth" "$IDROID_ROOT/Library/LaunchDaemons"
   if [ -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_ids_compat.dylib" ]; then
     cp -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_ids_compat.dylib" "$IDROID_ROOT/usr/lib/libunixnu_ids_compat.dylib"
     chmod 0755 "$IDROID_ROOT/usr/lib/libunixnu_ids_compat.dylib"
@@ -621,9 +621,17 @@ if [ "$IS_MACOS" = "1" ] && [ -d "$ROOT_DIR/unixnu-apple-services" ] && command 
     cp -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_music_bridge.dylib" "$IDROID_ROOT/usr/lib/libunixnu_music_bridge.dylib"
     chmod 0755 "$IDROID_ROOT/usr/lib/libunixnu_music_bridge.dylib"
   fi
+  if [ -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_ios_auth_compat.dylib" ]; then
+    cp -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_ios_auth_compat.dylib" "$IDROID_ROOT/usr/lib/libunixnu_ios_auth_compat.dylib"
+    chmod 0755 "$IDROID_ROOT/usr/lib/libunixnu_ios_auth_compat.dylib"
+  fi
   if [ -f "$ROOT_DIR/unixnu-apple-services/bin/unixnu-corefp-helper" ]; then
     cp -f "$ROOT_DIR/unixnu-apple-services/bin/unixnu-corefp-helper" "$IDROID_ROOT/private/var/ngpu/bin/unixnu-corefp-helper"
     chmod 0755 "$IDROID_ROOT/private/var/ngpu/bin/unixnu-corefp-helper"
+  fi
+  if [ -f "$ROOT_DIR/unixnu-apple-services/bin/unixnu-anisetted" ]; then
+    cp -f "$ROOT_DIR/unixnu-apple-services/bin/unixnu-anisetted" "$IDROID_ROOT/usr/libexec/unixnu-anisetted"
+    chmod 0755 "$IDROID_ROOT/usr/libexec/unixnu-anisetted"
   fi
   python3 - "$IDROID_ROOT" "$ROOT_DIR/unixnu-apple-services" <<'PY' || true
 import pathlib, plistlib, sys
@@ -664,23 +672,44 @@ if cache_path.exists():
     lds = doc.setdefault("LaunchDaemons", {})
     las = doc.setdefault("LaunchAgents", {})
 
-    # 2a. Register org.unixnu.corefp-helper
-    helper_plist_src = src / "daemons/org.unixnu.corefp-helper.plist"
-    if helper_plist_src.exists() and (root / "private/var/ngpu/bin/unixnu-corefp-helper").exists():
-        helper_job = plistlib.loads(helper_plist_src.read_bytes())
-        helper_key = "/System/Library/LaunchDaemons/org.unixnu.corefp-helper.plist"
-        if lds.get(helper_key) != helper_job:
-            lds[helper_key] = helper_job
-            changed = True
-        for dst in (
-            root / "Library/LaunchDaemons/org.unixnu.corefp-helper.plist",
-            root / "System/Library/LaunchDaemons/org.unixnu.corefp-helper.plist",
-        ):
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(plistlib.dumps(helper_job, fmt=plistlib.FMT_XML))
-            dst.chmod(0o644)
+    # 2a. Register org.unixnu.corefp-helper & org.unixnu.anisetted (loopback Anisette-v3 on 127.0.0.1:6969)
+    for daemon_plist, bin_rel in (
+        ("org.unixnu.corefp-helper.plist", "private/var/ngpu/bin/unixnu-corefp-helper"),
+        ("org.unixnu.anisetted.plist", "usr/libexec/unixnu-anisetted"),
+    ):
+        d_src = src / "daemons" / daemon_plist
+        if d_src.exists() and (root / bin_rel).exists():
+            d_job = plistlib.loads(d_src.read_bytes())
+            d_key = f"/System/Library/LaunchDaemons/{daemon_plist}"
+            if lds.get(d_key) != d_job:
+                lds[d_key] = d_job
+                changed = True
+            for dst in (
+                root / "Library/LaunchDaemons" / daemon_plist,
+                root / "System/Library/LaunchDaemons" / daemon_plist,
+            ):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(plistlib.dumps(d_job, fmt=plistlib.FMT_XML))
+                dst.chmod(0o644)
 
-    # 2b. Inject libunixnu_ids_compat.dylib into identityservicesd
+    # 2b. Re-enable Apple Services daemons previously dropped by stock fwprep (before DYLD injection)
+    for svc_name in (
+        "com.apple.cloudd.plist",
+        "com.apple.apsd.plist",
+        "com.apple.fairplaydeviceidentityd.plist",
+        "com.apple.AirPlayXPCHelper.plist",
+    ):
+        for folder, bucket in (("LaunchDaemons", lds), ("LaunchAgents", las)):
+            key = f"/System/Library/{folder}/{svc_name}"
+            p = root / f"System/Library/{folder}/{svc_name}"
+            if key not in bucket and p.exists():
+                try:
+                    bucket[key] = plistlib.loads(p.read_bytes())
+                    changed = True
+                except Exception:
+                    pass
+
+    # 2c. Inject libunixnu_ids_compat.dylib into identityservicesd
     if (root / "usr/lib/libunixnu_ids_compat.dylib").exists():
         for bucket in (lds, las):
             for k, job in list(bucket.items()):
@@ -702,22 +731,24 @@ if cache_path.exists():
                     p.chmod(0o644)
                     p.write_bytes(plistlib.dumps(pdoc, fmt=pfmt))
 
-    # 2c. Re-enable Apple Services daemons previously dropped by stock fwprep
-    for svc_name in (
-        "com.apple.cloudd.plist",
-        "com.apple.apsd.plist",
-        "com.apple.fairplaydeviceidentityd.plist",
-        "com.apple.AirPlayXPCHelper.plist",
-    ):
-        for folder, bucket in (("LaunchDaemons", lds), ("LaunchAgents", las)):
-            key = f"/System/Library/{folder}/{svc_name}"
-            p = root / f"System/Library/{folder}/{svc_name}"
-            if key not in bucket and p.exists():
-                try:
-                    bucket[key] = plistlib.loads(p.read_bytes())
-                    changed = True
-                except Exception:
-                    pass
+    # 2d. Inject libunixnu_ios_auth_compat.dylib into Apple Auth / iCloud / App Store daemons
+    #     so GSA requests carry valid Anisette-v3 headers from 127.0.0.1:6969 and avoid account locks.
+    if (root / "usr/lib/libunixnu_ios_auth_compat.dylib").exists():
+        auth_targets = (
+            "com.apple.akd",
+            "com.apple.cloudd",
+            "com.apple.cdpd",
+            "com.apple.apsd",
+            "com.apple.appstoreagent",
+            "com.apple.amsaccountsd",
+            "com.apple.itunesstored",
+        )
+        for bucket in (lds, las):
+            for k, job in list(bucket.items()):
+                if isinstance(job, dict) and any(t in k for t in auth_targets):
+                    env = job.setdefault("EnvironmentVariables", {})
+                    if isinstance(env, dict) and append_dyld(env, "/usr/lib/libunixnu_ios_auth_compat.dylib"):
+                        changed = True
 
     if changed:
         cache_path.chmod(0o644)

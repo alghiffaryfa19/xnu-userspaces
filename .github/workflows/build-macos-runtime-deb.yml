@@ -56,7 +56,7 @@ jobs:
           ref: main
           path: unixnu-src
 
-      - name: Build ids-compat, music-bridge, and corefp-helper (16K pages)
+      - name: Build ids-compat, music-bridge, corefp-helper, and anisetted/auth-compat (16K pages)
         run: |
           SDK_VER=$(xcrun --sdk macosx --show-sdk-version)
           echo "Host macOS SDK version: $SDK_VER"
@@ -68,14 +68,26 @@ jobs:
               unixnu-src/scripts/music-bridge/build.py \
               unixnu-src/scripts/corefp-helper/build.py
           fi
+          # Build apple-auth-compat (unixnu-anisetted + libunixnu_ios_auth_compat.dylib) as arm64e macOS
+          # so arm64e system daemons (akd, cloudd, apsd, cdpd, appstoreagent) can load the dylib.
+          sed -i '' "s/\"host\": \"arm64-apple-macos\"/\"host\": \"arm64e-apple-macos${SDK_MAJOR}.0\"/g" \
+            unixnu-src/scripts/apple-auth-compat/build.py
+          sed -i '' 's/arch = "arm64" if target == "host" else "arm64e"/arch = "arm64e"/g' \
+            unixnu-src/scripts/apple-auth-compat/build.py
+
           mkdir -p out-apple-services/lib out-apple-services/bin out-apple-services/daemons
           python3 unixnu-src/scripts/ids-compat/build.py build/ids-compat macos27 --pagesize 16384
           python3 unixnu-src/scripts/music-bridge/build.py build/music-bridge macos27 --pagesize 16384
           python3 unixnu-src/scripts/corefp-helper/build.py build/corefp-helper macos27 --pagesize 16384
+          python3 unixnu-src/scripts/apple-auth-compat/build.py build/apple-auth-compat host --pagesize 16384
+
           cp -a build/ids-compat/lib/libunixnu_ids_compat.dylib out-apple-services/lib/
           cp -a build/music-bridge/lib/libunixnu_music_bridge.dylib out-apple-services/lib/
+          cp -a build/apple-auth-compat/lib/libunixnu_ios_auth_compat.dylib out-apple-services/lib/
           cp -a build/corefp-helper/bin/unixnu-corefp-helper out-apple-services/bin/
+          cp -a build/apple-auth-compat/bin/unixnu-anisetted out-apple-services/bin/
           cp -a build/corefp-helper/daemons/org.unixnu.corefp-helper.plist out-apple-services/daemons/
+          cp -a build/apple-auth-compat/daemons/org.unixnu.anisetted.plist out-apple-services/daemons/
           ls -lh out-apple-services/lib out-apple-services/bin out-apple-services/daemons
 
       - name: Upload UniXNU Apple Services artifact
@@ -247,7 +259,7 @@ jobs:
             cp -a stage-apple-services/. "$PKG/opt/xnu-userspaces/unixnu-apple-services/"
             chmod -R a+rX "$PKG/opt/xnu-userspaces/unixnu-apple-services"
             chmod 0755 "$PKG/opt/xnu-userspaces/unixnu-apple-services/lib/"*.dylib 2>/dev/null || true
-            chmod 0755 "$PKG/opt/xnu-userspaces/unixnu-apple-services/bin/unixnu-corefp-helper" 2>/dev/null || true
+            chmod 0755 "$PKG/opt/xnu-userspaces/unixnu-apple-services/bin/"* 2>/dev/null || true
           fi
 
           # Runtime scripts
