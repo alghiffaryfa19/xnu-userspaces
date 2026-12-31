@@ -6,7 +6,7 @@ on:
       nativemetal_ref:
         required: false
         type: string
-        default: "fuxi/ycbcr-csc-turnip"
+        default: "main"
       macos_runner:
         required: false
         type: string
@@ -22,9 +22,9 @@ on:
           - UniXNU/NativeMetal
           - zus12873/NativeMetal
       nativemetal_ref:
-        description: "Git ref/branch (fuxi/ycbcr-csc-turnip or main for UniXNU)"
+        description: "Git ref/branch (main includes A740 GMEM #138 + ordering #153 + barrier #155)"
         required: false
-        default: "fuxi/ycbcr-csc-turnip"
+        default: "main"
       macos_runner:
         description: "macOS runner (macos-15 has much shorter queue than macos-26)"
         required: false
@@ -62,11 +62,11 @@ jobs:
           "$PWD/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging
           "$PWD/mesa-venv/bin/meson" --version
 
-      - name: Checkout NativeMetal (${{ inputs.repository || 'UniXNU/NativeMetal' }} @ ${{ inputs.nativemetal_ref || 'fuxi/ycbcr-csc-turnip' }})
+      - name: Checkout NativeMetal (${{ inputs.repository || 'UniXNU/NativeMetal' }} @ ${{ inputs.nativemetal_ref || 'main' }})
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository || 'UniXNU/NativeMetal' }}
-          ref: ${{ inputs.nativemetal_ref || 'fuxi/ycbcr-csc-turnip' }}
+          ref: ${{ inputs.nativemetal_ref || 'main' }}
           path: nativemetal
 
       - name: Apply OneiOS NativeMetal V2 patches and 7.3 GiB / A740 tuning (Native 0x4147 ABI v2)
@@ -143,18 +143,21 @@ jobs:
           # fixed_frag_lph_cpf) never exceed A740's 512-vec4 combined constant file budget.
           cabi_cpp = nm_root / "cpp/air-to-nir/src/air_to_nir_cabi.cpp"
           cabi_src = cabi_cpp.read_text(encoding="utf-8")
-          anchor = "    if (ctx->ir3->gen >= 7) {"
-          assert anchor in cabi_src, "Could not find ctx->ir3->gen >= 7 anchor in air_to_nir_cabi.cpp"
-          cap_snippet = (
-              "    for (struct ir3_compiler *c : {ctx->ir3, ctx->ir3_safe, ctx->ir3_gfx, ctx->ir3_gfx_safe}) {\n"
-              "        if (!c) continue;\n"
-              "        if (c->max_const_geom > 252u) c->max_const_geom = 252u;\n"
-              "        if (c->max_const_frag > 252u) c->max_const_frag = 252u;\n"
-              "    }\n"
-          )
-          cabi_src = cabi_src.replace(anchor, cap_snippet + anchor, 1)
-          cabi_cpp.write_text(cabi_src, encoding="utf-8")
-          print(f"Patched {cabi_cpp} with per-stage 252-vec4 constlen cap")
+          if "apply_gfx_const_partition" in cabi_src:
+              print(f"{cabi_cpp} already has upstream 128/384 gfx const partition; skipping manual 252 cap")
+          else:
+              anchor = "    if (ctx->ir3->gen >= 7) {"
+              assert anchor in cabi_src, "Could not find ctx->ir3->gen >= 7 anchor in air_to_nir_cabi.cpp"
+              cap_snippet = (
+                  "    for (struct ir3_compiler *c : {ctx->ir3, ctx->ir3_safe, ctx->ir3_gfx, ctx->ir3_gfx_safe}) {\n"
+                  "        if (!c) continue;\n"
+                  "        if (c->max_const_geom > 252u) c->max_const_geom = 252u;\n"
+                  "        if (c->max_const_frag > 252u) c->max_const_frag = 252u;\n"
+                  "    }\n"
+              )
+              cabi_src = cabi_src.replace(anchor, cap_snippet + anchor, 1)
+              cabi_cpp.write_text(cabi_src, encoding="utf-8")
+              print(f"Patched {cabi_cpp} with per-stage 252-vec4 constlen cap")
           PY
 
       - name: Build libnative_metal_v2_ffi.a for arm64e-apple-darwin
