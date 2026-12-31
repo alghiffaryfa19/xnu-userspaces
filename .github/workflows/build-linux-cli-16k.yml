@@ -308,6 +308,48 @@ jobs:
           sudo -E ./build.sh images
           sudo chown -R "$(id -u):$(id -g)" out
 
+          # Rebuild Android v0 boot images WITHOUT ramdisk (matching Linux-xiaomi-sheng/sheng-kernel_build.sh):
+          # Image.gz + DTB for our 16K kernel is >16 MiB, which overlaps debian-xiaomi-sheng's
+          # ramdisk_addr=0x01000000 (16 MiB) during `fastboot boot`. UFS + ext4 are built-in (=y),
+          # so no ramdisk is needed for fastboot boot (while uboot-linux-bundle keeps initramfs.gz).
+          python3 - build/uboot-linux out/boot-linux-native.img out/boot-linux-singleboot.img <<'PY'
+          import hashlib, pathlib, struct, sys
+          bundle = pathlib.Path(sys.argv[1])
+          dual_out = pathlib.Path(sys.argv[2])
+          single_out = pathlib.Path(sys.argv[3])
+          kernel = (bundle / "Image.gz").read_bytes() + (bundle / "linux.dtb").read_bytes()
+          dual_cmdline = (bundle / "cmdline.txt").read_text().strip()
+          if "root=PARTLABEL=linux" in dual_cmdline:
+              single_cmdline = dual_cmdline.replace("root=PARTLABEL=linux", "root=PARTLABEL=userdata", 1)
+          else:
+              single_cmdline = f"root=PARTLABEL=userdata {dual_cmdline}"
+          def build_v0(out_path: pathlib.Path, cmdline_str: str) -> None:
+              cmdline = cmdline_str.encode("ascii")
+              page = 4096
+              cmd_main = cmdline[:512].ljust(512, b"\x00")
+              cmd_extra = cmdline[512:].ljust(1024, b"\x00")
+              h = hashlib.sha1()
+              h.update(kernel); h.update(struct.pack("<I", len(kernel)))
+              h.update(struct.pack("<I", 0))  # ramdisk_size = 0
+              h.update(struct.pack("<I", 0))  # second_size = 0
+              boot_id = h.digest().ljust(32, b"\x00")
+              header = struct.pack(
+                  "<8s10I16s512s32s1024s",
+                  b"ANDROID!",
+                  len(kernel), 0x00008000,
+                  0, 0x02000000,
+                  0, 0x00F00000,
+                  0x01E00000, page,
+                  0, 0, b"", cmd_main, boot_id, cmd_extra,
+              ).ljust(page, b"\x00")
+              rem = len(kernel) % page
+              kpad = kernel if rem == 0 else kernel + b"\x00" * (page - rem)
+              out_path.write_bytes(header + kpad)
+              print(f"[boot-16k] Created {out_path} ({out_path.stat().st_size / 1048576:.2f} MiB, no-ramdisk)")
+          build_v0(dual_out, dual_cmdline)
+          build_v0(single_out, single_cmdline)
+          PY
+
           PAGE_SIZE="${{ inputs.page_size || '16k' }}"
           SUFFIX="${PAGE_SIZE}"
           if [ "${{ inputs.include_xnu_runtime }}" = "true" ]; then
