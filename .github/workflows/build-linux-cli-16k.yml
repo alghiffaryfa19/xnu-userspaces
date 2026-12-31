@@ -142,9 +142,9 @@ jobs:
           Version: ${DEB_VER}
           Architecture: arm64
           Maintainer: alghiffaryfa19
-          Provides: linux-image-xiaomi-sheng
-          Replaces: linux-xiaomi-sheng
-          Conflicts: linux-xiaomi-sheng
+          Provides: linux-image-xiaomi-sheng, linux-headers-sm8550
+          Replaces: linux-xiaomi-sheng, linux-headers-sm8550
+          Conflicts: linux-xiaomi-sheng, linux-headers-sm8550
           Section: kernel
           Priority: optional
           Description: Mainline SM8550 Linux kernel (${KREL}, ${PAGE_SIZE} pages) for Xiaomi Pad 6S Pro (sheng)
@@ -215,8 +215,9 @@ jobs:
           ./build.sh check
           ./build.sh fetch
 
-          # Replace stock 4K linux-image-sm8550*.deb with our newly compiled 16K/4K kernel .deb
-          rm -f build/debs/linux-image-sm8550*.deb build/debs/linux-xiaomi-sheng*.deb
+          # Replace stock 4K linux-image-sm8550* & linux-headers-sm8550* with our newly compiled 16K/4K kernel .deb
+          # (our 16K kernel .deb already bundles /usr/src/linux-headers-<krel> and provides linux-headers-sm8550)
+          rm -f build/debs/linux-image-sm8550*.deb build/debs/linux-headers-sm8550*.deb build/debs/linux-xiaomi-sheng*.deb
           cp -f ../stage-kernel/*.deb build/debs/
 
           # Optionally include prebuilt xnu-macos-runtime_arm64.deb from this repository's runtime-latest release
