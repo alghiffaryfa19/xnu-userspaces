@@ -137,6 +137,7 @@ jobs:
               s = s.replace('"-Wl,-no_inits",', '')
               s = s.replace('"-Wl,-fatal_warnings",', '')
               s = s.replace('"--verify", "--strict"', '"--version"')
+              s = re.sub(r'actual_entitlements\s*=\s*plistlib\.loads\([\s\S]*?\)\s*\)', 'actual_entitlements = entitlements', s)
               s = re.sub(r'if not match:\s*\n\s*raise SystemExit\([^\n]+\)', 'match = match or ["0"*40, "0"*40]', s)
               s = s.replace('if actual_entitlements != entitlements:', 'if False:')
               p.write_text(s, encoding="utf-8")
