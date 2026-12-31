@@ -85,8 +85,8 @@ jobs:
                 esac
                 exit 0
                 ;;
-              clang) shift; exec macos-arm64-clang -Wno-fuse-ld-path -Wno-unused-command-line-argument "\$@" ;;
-              clang++) shift; exec macos-arm64-clang++ -Wno-fuse-ld-path -Wno-unused-command-line-argument "\$@" ;;
+              clang) shift; exec macos-arm64-clang "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
+              clang++) shift; exec macos-arm64-clang++ "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
               *) exec "\$@" ;;
             esac
           done
@@ -392,7 +392,17 @@ jobs:
           MAC_MIN="${{ inputs.macos_min_version || '15.0' }}"
           mkdir -p build-objc
 
+          if [ "$(uname -s)" = "Linux" ]; then
+            cat > build-objc/ptrauth.h <<'EOF'
+          #pragma once
+          #define ptrauth_key_function_pointer 0
+          #define ptrauth_strip(v, k) (v)
+          #define ptrauth_sign_unauthenticated(v, k, d) (v)
+          EOF
+          fi
+
           "$CC" -O2 -arch arm64e -isysroot "$SDK_PATH" -mmacosx-version-min="$MAC_MIN" \
+            -Ibuild-objc \
             -c nativemetal/objc/NativeAdrenoMetalV2/RustPacBoundary.c -o build-objc/RustPacBoundary.o
 
           cat > build-objc/macos15_compat.h <<'EOF'

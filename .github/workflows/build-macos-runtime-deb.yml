@@ -87,8 +87,8 @@ jobs:
                 esac
                 exit 0
                 ;;
-              clang) shift; exec macos-arm64-clang -Wno-fuse-ld-path -Wno-unused-command-line-argument "\$@" ;;
-              clang++) shift; exec macos-arm64-clang++ -Wno-fuse-ld-path -Wno-unused-command-line-argument "\$@" ;;
+              clang) shift; exec macos-arm64-clang "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
+              clang++) shift; exec macos-arm64-clang++ "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
               *) exec "\$@" ;;
             esac
           done
