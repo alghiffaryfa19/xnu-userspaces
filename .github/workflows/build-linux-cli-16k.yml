@@ -1,0 +1,363 @@
+name: Build Linux CLI 16K RootFS & Boot Images (Debian 14 Forky + XNU Runtime)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "SM8550 mainline kernel version (branch sheng-<ver>)"
+        required: true
+        default: "7.3.4"
+        type: string
+      page_size:
+        description: "ARM64 kernel page size (16k = Apple Silicon native 16KB, 4k = standard)"
+        required: true
+        type: choice
+        default: "16k"
+        options:
+          - "16k"
+          - "4k"
+      packages_tag:
+        description: "Device packages tag in alghiffaryfa19/sheng-debian-packages"
+        required: true
+        default: "debian-14-deb"
+        type: string
+      include_xnu_runtime:
+        description: "Pre-install xnu-macos-runtime_arm64.deb (runtime-latest) & tty1 macos-boot-menu"
+        required: true
+        type: boolean
+        default: true
+      username:
+        description: "Default Linux username"
+        required: true
+        default: "xiaomi-sheng"
+        type: string
+      password:
+        description: "Default Linux password"
+        required: true
+        default: "147147"
+        type: string
+      dual_partition:
+        description: "Dual-boot root PARTLABEL (default: linux)"
+        required: false
+        default: "linux"
+        type: string
+      publish_release:
+        description: "Publish built images to GitHub Release (linux-cli-16k-latest)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  # Stage 1: Build SM8550 kernel with 16KB page size (CONFIG_ARM64_16K_PAGES=y) from Linux-xiaomi-sheng config + patches
+  build-kernel-16k:
+    name: "Stage 1: Build SM8550 Kernel (${{ inputs.kernel_version || '7.3.4' }}-${{ inputs.page_size || '16k' }})"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    outputs:
+      kernel_release: ${{ steps.compile.outputs.kernel_release }}
+    steps:
+      - name: Checkout Linux-xiaomi-sheng (sm8550.config & patches)
+        uses: actions/checkout@v4
+        with:
+          repository: alghiffaryfa19/Linux-xiaomi-sheng
+          ref: xnulinux-support
+          path: linux-sheng-cfg
+
+      - name: Cache ccache for SM8550 kernel
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.ccache
+          key: sm8550-kernel-${{ inputs.kernel_version || '7.3.4' }}-${{ inputs.page_size || '16k' }}-${{ hashFiles('linux-sheng-cfg/sm8550.config', 'linux-sheng-cfg/patch/*.patch') }}
+          restore-keys: |
+            sm8550-kernel-${{ inputs.kernel_version || '7.3.4' }}-${{ inputs.page_size || '16k' }}-
+            sm8550-kernel-${{ inputs.kernel_version || '7.3.4' }}-
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache clang debhelper dpkg-dev flex \
+            libelf-dev libssl-dev lld llvm rsync
+          mkdir -p /home/runner/.ccache
+          ccache --set-config=max_size=10G
+          ccache --set-config=cache_dir=/home/runner/.ccache
+          ccache --set-config=sloppiness=file_macro,locale,time_macros
+
+      - name: Clone, patch, configure (16KB pages), and compile SM8550 kernel
+        id: compile
+        run: |
+          KVER="${{ inputs.kernel_version || '7.3.4' }}"
+          PAGE_SIZE="${{ inputs.page_size || '16k' }}"
+
+          export CCACHE_DIR=/home/runner/.ccache
+          export CCACHE_MAXSIZE=10G
+          export PATH="/usr/lib/ccache:$PATH"
+
+          git clone --depth 1 --branch "sheng-${KVER}" https://github.com/alghiffaryfa19/sm8550-mainline.git linux-src
+          cd linux-src
+
+          for p in ../linux-sheng-cfg/patch/*.patch; do
+            [ -f "$p" ] || continue
+            git apply --check "$p"
+            git apply "$p"
+            echo "Applied patch: $(basename "$p")"
+          done
+
+          cp ../linux-sheng-cfg/sm8550.config .config
+          if [ "$PAGE_SIZE" = "16k" ]; then
+            echo "Enabling CONFIG_ARM64_16K_PAGES=y (native Apple Silicon 16KB page size)..."
+            ./scripts/config --disable ARM64_4K_PAGES --disable ARM64_64K_PAGES --enable ARM64_16K_PAGES
+            ./scripts/config --set-str LOCALVERSION "-16k"
+          fi
+          make ARCH=arm64 CC="ccache clang" LLVM=1 olddefconfig
+          grep -E "CONFIG_ARM64_.*_PAGES|CONFIG_LOCALVERSION=" .config || true
+
+          make -j"$(nproc)" ARCH=arm64 CC="ccache clang" LLVM=1
+          KREL="$(make kernelrelease -s)"
+          echo "kernel_release=$KREL" >> "$GITHUB_OUTPUT"
+          echo "Built kernel release: $KREL"
+
+          # Package as Debian package compatible with debian-xiaomi-sheng's build-images.sh (/boot/sheng/vmlinuz + sheng.dtb)
+          PKG="$PWD/../pkg-kernel"
+          mkdir -p "$PKG/DEBIAN" "$PKG/boot/sheng"
+          install -Dm644 arch/arm64/boot/Image.gz "$PKG/boot/sheng/vmlinuz"
+          install -Dm644 arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dtb "$PKG/boot/sheng/sheng.dtb"
+          install -Dm644 arch/arm64/boot/Image.gz "$PKG/boot/vmlinuz-${KREL}"
+          install -Dm644 arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dtb "$PKG/boot/sm8550-xiaomi-sheng-${KREL}.dtb"
+          install -Dm644 .config "$PKG/boot/config-${KREL}"
+          install -Dm644 System.map "$PKG/boot/System.map-${KREL}"
+
+          make -j"$(nproc)" ARCH=arm64 CC="ccache clang" LLVM=1 INSTALL_MOD_PATH="$PKG" modules_install
+          rm -f "$PKG/lib/modules/${KREL}/build" "$PKG/lib/modules/${KREL}/source"
+          srctree=. objtree=. SRCARCH=arm64 KCONFIG_CONFIG=.config HOSTCC="clang" CC="clang" \
+            ./scripts/package/install-extmod-build "$PKG/usr/src/linux-headers-${KREL}" || true
+          ln -sf "/usr/src/linux-headers-${KREL}" "$PKG/lib/modules/${KREL}/build"
+
+          DEB_VER="${KREL}-$(date -u +%Y%m%d)"
+          cat > "$PKG/DEBIAN/control" <<EOF
+          Package: linux-image-sm8550
+          Version: ${DEB_VER}
+          Architecture: arm64
+          Maintainer: alghiffaryfa19
+          Provides: linux-image-xiaomi-sheng
+          Replaces: linux-xiaomi-sheng
+          Conflicts: linux-xiaomi-sheng
+          Section: kernel
+          Priority: optional
+          Description: Mainline SM8550 Linux kernel (${KREL}, ${PAGE_SIZE} pages) for Xiaomi Pad 6S Pro (sheng)
+          EOF
+
+          cat > "$PKG/DEBIAN/postinst" <<EOF
+          #!/bin/sh
+          set -e
+          depmod -a "${KREL}" || true
+          EOF
+          chmod 0755 "$PKG/DEBIAN/postinst"
+
+          mkdir -p "$PWD/../out-kernel"
+          dpkg-deb --build --root-owner-group "$PKG" "$PWD/../out-kernel/linux-image-sm8550-${PAGE_SIZE}_arm64.deb"
+          ls -lh "$PWD/../out-kernel/"
+          ccache --show-stats || true
+
+      - name: Upload SM8550 kernel .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-sm8550-${{ inputs.page_size || '16k' }}-deb
+          path: out-kernel/*.deb
+          retention-days: 7
+
+  # Stage 2: Build Debian 14 (Forky) CLI rootfs + boot images using debian-xiaomi-sheng + 16K kernel + xnu-macos-runtime
+  build-cli-rootfs:
+    name: "Stage 2: Build Debian 14 CLI (${{ inputs.page_size || '16k' }}) + XNU Runtime Images"
+    runs-on: ubuntu-24.04-arm
+    needs: [build-kernel-16k]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout debian-xiaomi-sheng builder (reference)
+        uses: actions/checkout@v4
+        with:
+          repository: alghiffaryfa19/debian-xiaomi-sheng
+          ref: main
+          path: debian-sheng
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install rootfs & image build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            android-sdk-libsparse-utils ca-certificates cpio curl \
+            debootstrap dpkg-dev e2fsprogs gnupg gzip mmdebstrap \
+            python3 tar xz-utils zstd
+          curl -sSL https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb -o /tmp/debian-archive-keyring.deb
+          sudo dpkg -i /tmp/debian-archive-keyring.deb
+          rm -f /tmp/debian-archive-keyring.deb
+
+      - name: Download newly built SM8550 kernel .deb
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-sm8550-${{ inputs.page_size || '16k' }}-deb
+          path: stage-kernel
+
+      - name: Fetch sheng-debian-packages, swap in 16K kernel, and optionally stage xnu-macos-runtime
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHENG_PACKAGES_TAG: ${{ inputs.packages_tag || 'debian-14-deb' }}
+          SHENG_DE: cli
+        run: |
+          cd debian-sheng
+          ./build.sh check
+          ./build.sh fetch
+
+          # Replace stock 4K linux-image-sm8550*.deb with our newly compiled 16K/4K kernel .deb
+          rm -f build/debs/linux-image-sm8550*.deb build/debs/linux-xiaomi-sheng*.deb
+          cp -f ../stage-kernel/*.deb build/debs/
+
+          # Optionally include prebuilt xnu-macos-runtime_arm64.deb from this repository's runtime-latest release
+          if [ "${{ inputs.include_xnu_runtime }}" = "true" ]; then
+            echo "Downloading xnu-macos-runtime_arm64.deb from ${{ github.repository }} (runtime-latest)..."
+            gh release download runtime-latest \
+              --repo "${{ github.repository }}" \
+              --pattern "xnu-macos-runtime_arm64.deb" \
+              --dir build/debs \
+              --clobber
+          fi
+
+          # Tune kernel_cmdline for XNU / NativeMetal DMA-BUF & 16K pages (udmabuf 512MB + swiotlb 8192)
+          python3 - "${{ inputs.dual_partition || 'linux' }}" <<'PY'
+          import json, pathlib, sys
+          part = sys.argv[1]
+          p = pathlib.Path("config/debian-forky.json")
+          d = json.loads(p.read_text(encoding="utf-8"))
+          d["kernel_cmdline"] = (
+              f"root=PARTLABEL={part} rootwait rw console=tty0 "
+              "systemd.gpt_auto=no cryptomgr.notests systemd.show_status=auto "
+              "loglevel=3 audit=0 udmabuf.size_limit_mb=512 swiotlb=8192"
+          )
+          # Include zram-tools / systemd-zram-generator + ffmpeg for XNU runtime
+          extra = ["systemd-zram-generator", "ffmpeg", "cage", "foot", "seatd"]
+          for pkg in extra:
+              if pkg not in d["base_packages"]:
+                  d["base_packages"].append(pkg)
+          p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+          print("Updated kernel_cmdline:", d["kernel_cmdline"])
+          PY
+          ls -lh build/debs/
+
+      - name: Build Debian 14 CLI rootfs, apply XNU/16K tuning, and pack sparse + boot images
+        env:
+          SHENG_DE: cli
+          SHENG_USER: ${{ inputs.username || 'xiaomi-sheng' }}
+          SHENG_PASSWORD: ${{ inputs.password || '147147' }}
+          SHENG_HOSTNAME: xiaomi-sheng-16k
+          SHENG_AUTOLOGIN: "true"
+        run: |
+          cd debian-sheng
+          sudo -E ./build.sh rootfs
+
+          # Apply 16K/XNU CLI customizations inside build/rootfs before packing images:
+          #   1. 5.5 GiB zstd ZRAM (page-cluster=0, swappiness=10, THP=madvise)
+          #   2. tty1 autologin -> /usr/local/bin/macos-boot-menu (when xnu-macos-runtime is installed)
+          #   3. Add user to video/render/input/audio/bluetooth/sudo groups
+          sudo bash -e -s "$SHENG_USER" "${{ inputs.include_xnu_runtime }}" <<'ROOTFS_EOF'
+          USER_NAME="$1"
+          WITH_XNU="$2"
+          ROOTFS="build/rootfs"
+
+          mkdir -p "$ROOTFS/etc/systemd" "$ROOTFS/etc/sysctl.d" "$ROOTFS/etc/systemd/system/getty@tty1.service.d"
+
+          cat > "$ROOTFS/etc/systemd/zram-generator.conf" <<'EOF'
+          [zram0]
+          zram-size = min(ram * 0.75, 5632)
+          compression-algorithm = zstd
+          swap-priority = 100
+          EOF
+
+          cat > "$ROOTFS/etc/sysctl.d/99-sheng-16k.conf" <<'EOF'
+          vm.swappiness = 10
+          vm.vfs_cache_pressure = 50
+          vm.page-cluster = 0
+          EOF
+
+          cat > "$ROOTFS/etc/systemd/system/getty@tty1.service.d/autologin.conf" <<EOF
+          [Service]
+          ExecStart=
+          ExecStart=-/sbin/agetty --autologin ${USER_NAME} --noclear %I \$TERM
+          EOF
+
+          chroot "$ROOTFS" usermod -aG sudo,video,render,input,audio,bluetooth,netdev "$USER_NAME" || true
+
+          if [ "$WITH_XNU" = "true" ] && [ -x "$ROOTFS/usr/local/bin/macos-boot-menu" ]; then
+            cat > "$ROOTFS/home/${USER_NAME}/.bash_profile" <<'EOF'
+          if [ -z "${SSH_CONNECTION:-}" ] && [ "$(tty 2>/dev/null || true)" = "/dev/tty1" ] && [ -x /usr/local/bin/macos-boot-menu ]; then
+            exec /usr/local/bin/macos-boot-menu
+          fi
+          [ -f ~/.bashrc ] && . ~/.bashrc
+          EOF
+            chroot "$ROOTFS" chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}/.bash_profile"
+          fi
+          ROOTFS_EOF
+
+          sudo -E ./build.sh images
+          sudo chown -R "$(id -u):$(id -g)" out
+
+          PAGE_SIZE="${{ inputs.page_size || '16k' }}"
+          SUFFIX="${PAGE_SIZE}"
+          if [ "${{ inputs.include_xnu_runtime }}" = "true" ]; then
+            SUFFIX="${PAGE_SIZE}-xnu"
+          fi
+
+          mv out/root-debian-cli.sparse.img "out/root-debian-cli-${SUFFIX}.sparse.img"
+          mv out/uboot-linux-bundle.tar.gz "out/uboot-linux-bundle-${PAGE_SIZE}.tar.gz"
+          mv out/boot-linux-native.img "out/boot-linux-native-${PAGE_SIZE}.img"
+          mv out/boot-linux-singleboot.img "out/boot-linux-singleboot-${PAGE_SIZE}.img"
+          cp -f ../stage-kernel/*.deb out/
+
+          ./tools/pack-release-file.sh "out/root-debian-cli-${SUFFIX}.sparse.img"
+          rm -f out/SHA256SUMS
+          (cd out && sha256sum * > SHA256SUMS)
+          ls -lh out/
+
+      - name: Upload Linux CLI 16K release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-cli-${{ inputs.page_size || '16k' }}-images
+          path: |
+            debian-sheng/out/root-debian-cli-*.sparse.img.zst*
+            debian-sheng/out/uboot-linux-bundle-*.tar.gz
+            debian-sheng/out/boot-linux-native-*.img
+            debian-sheng/out/boot-linux-singleboot-*.img
+            debian-sheng/out/linux-image-sm8550-*.deb
+            debian-sheng/out/SHA256SUMS
+          retention-days: 14
+
+      - name: Publish to GitHub Release (linux-cli-16k-latest)
+        if: ${{ inputs.publish_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: linux-cli-${{ inputs.page_size || '16k' }}-latest
+          name: "Debian 14 CLI (${{ inputs.page_size || '16k' }} Kernel + XNU Runtime) for Xiaomi Pad 6S Pro"
+          body: |
+            Debian 14 (Forky) minimal CLI image for Xiaomi Pad 6S Pro (`sheng`, SM8550), built from `alghiffaryfa19/debian-xiaomi-sheng` with native **${{ inputs.page_size || '16k' }}** SM8550 kernel (`${{ needs.build-kernel-16k.outputs.kernel_release }}`) from `alghiffaryfa19/Linux-xiaomi-sheng`.
+
+            ### Included
+            - Mainline SM8550 kernel `${{ needs.build-kernel-16k.outputs.kernel_release }}` (`CONFIG_ARM64_16K_PAGES=y`, `udmabuf.size_limit_mb=512`, `swiotlb=8192`)
+            - Xiaomi Pad 6S Pro device packages (`alghiffaryfa19/sheng-debian-packages` `${{ inputs.packages_tag || 'debian-14-deb' }}`: firmware, ALSA UCM2, Qualcomm Iris VA-API, Pogo keyboard, sensors, MiPPS charging)
+            - 5.5 GiB `zstd` ZRAM (`vm.page-cluster=0`, `vm.swappiness=10`)
+            - `xnu-macos-runtime` pre-installed (`include_xnu_runtime=${{ inputs.include_xnu_runtime }}`) with `tty1` auto-login → `macos-boot-menu`
+            - Dual-boot (`boot-linux-native-${{ inputs.page_size || '16k' }}.img`, `uboot-linux-bundle-${{ inputs.page_size || '16k' }}.tar.gz`) & Single-boot (`boot-linux-singleboot-${{ inputs.page_size || '16k' }}.img`) images
+          files: |
+            debian-sheng/out/root-debian-cli-*.sparse.img.zst*
+            debian-sheng/out/uboot-linux-bundle-*.tar.gz
+            debian-sheng/out/boot-linux-native-*.img
+            debian-sheng/out/boot-linux-singleboot-*.img
+            debian-sheng/out/linux-image-sm8550-*.deb
+            debian-sheng/out/SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
