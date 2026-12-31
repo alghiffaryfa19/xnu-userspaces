@@ -55,7 +55,7 @@ jobs:
         uses: alghiffaryfa19/xcodebuild-linux-action-arm64/actions/setup@main
         with:
           accept-apple-sdk-license: "true"
-          sdk-version: "latest"
+          sdk-version: "15"
           deployment-target: "15.0"
           install-codesign-shim: "true"
 
@@ -87,8 +87,8 @@ jobs:
                 esac
                 exit 0
                 ;;
-              clang) shift; exec macos-arm64-clang "\$@" ;;
-              clang++) shift; exec macos-arm64-clang++ "\$@" ;;
+              clang) shift; exec macos-arm64-clang -Wno-fuse-ld-path -Wno-unused-command-line-argument "\$@" ;;
+              clang++) shift; exec macos-arm64-clang++ -Wno-fuse-ld-path -Wno-unused-command-line-argument "\$@" ;;
               *) exec "\$@" ;;
             esac
           done
