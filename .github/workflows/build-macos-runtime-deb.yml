@@ -642,6 +642,7 @@ jobs:
           # Boot selector menu directly on tty1 (fbcon works natively with physical keyboard; Cage only starts for macOS)
           cat > "$PKG/usr/local/bin/macos-boot-menu" <<'EOF'
           #!/usr/bin/env bash
+          export MACOS_BOOT_MENU_SHOWN=1
           brightnessctl -c backlight set 70% >/dev/null 2>&1 || true
 
           clear || true

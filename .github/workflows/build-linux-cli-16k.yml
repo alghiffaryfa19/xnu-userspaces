@@ -296,7 +296,8 @@ jobs:
 
           if [ "$WITH_XNU" = "true" ] && [ -x "$ROOTFS/usr/local/bin/macos-boot-menu" ]; then
             cat > "$ROOTFS/home/${USER_NAME}/.bash_profile" <<'EOF'
-          if [ -z "${SSH_CONNECTION:-}" ] && [ "$(tty 2>/dev/null || true)" = "/dev/tty1" ] && [ -x /usr/local/bin/macos-boot-menu ]; then
+          if [ -z "${SSH_CONNECTION:-}" ] && [ -z "${MACOS_BOOT_MENU_SHOWN:-}" ] && [ "$(tty 2>/dev/null || true)" = "/dev/tty1" ] && [ -x /usr/local/bin/macos-boot-menu ]; then
+            export MACOS_BOOT_MENU_SHOWN=1
             exec /usr/local/bin/macos-boot-menu
           fi
           [ -f ~/.bashrc ] && . ~/.bashrc
