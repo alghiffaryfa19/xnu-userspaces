@@ -762,10 +762,33 @@ def brightness_and_hostctl_loop(guest_root: str):
                         elif sub == "scan":
                             subprocess.run(["bluetoothctl", "--timeout", "8", "scan", "on"], capture_output=True, timeout=12)
                             print("host-bridge: bluetooth scan done", flush=True)
-                        elif sub in ("pair", "connect", "disconnect", "trust") and len(parts) >= 3:
+                        elif sub in ("devices", "paired"):
+                            args = ["bluetoothctl", "devices", "Paired"] if sub == "paired" else ["bluetoothctl", "devices"]
+                            r = subprocess.run(args, capture_output=True, text=True, timeout=5)
+                            print(f"host-bridge: bluetooth {sub}:\n{r.stdout.strip()}", flush=True)
+                        elif sub in ("pair", "connect", "disconnect", "trust", "remove") and len(parts) >= 3:
                             mac = parts[2]
                             subprocess.run(["bluetoothctl", sub, mac], capture_output=True, timeout=10)
                             print(f"host-bridge: bluetooth {sub} {mac}", flush=True)
+                    elif cmd == "airdrop" and len(parts) >= 2:
+                        sub = parts[1].lower()
+                        mac_dl = os.path.join(guest_root, "Users", "darwin", "Downloads")
+                        os.makedirs(mac_dl, exist_ok=True)
+                        if sub == "on":
+                            subprocess.run(["sudo", "-n", "systemctl", "start", "owly"], capture_output=True, timeout=8)
+                            print(f"host-bridge: owly AirDrop receiver started -> {mac_dl}", flush=True)
+                        elif sub == "off":
+                            subprocess.run(["sudo", "-n", "systemctl", "stop", "owly"], capture_output=True, timeout=8)
+                            print("host-bridge: owly AirDrop receiver stopped", flush=True)
+                        elif sub == "send" and len(parts) >= 3:
+                            # Translate macOS guest path (e.g. /Users/darwin/Desktop/a.jpg) to host rootfs path
+                            gpath = " ".join(parts[2:]).strip()
+                            hpath = os.path.join(guest_root, gpath.lstrip("/")) if gpath.startswith("/") else gpath
+                            if os.path.exists(hpath):
+                                subprocess.Popen(["owly", "send", hpath], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                print(f"host-bridge: owly AirDrop send -> {hpath}", flush=True)
+                            else:
+                                print(f"host-bridge: owly AirDrop send missing file: {hpath}", flush=True)
         except OSError:
             pass
         time.sleep(0.15)

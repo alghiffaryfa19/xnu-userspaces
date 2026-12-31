@@ -36,7 +36,9 @@ Run real **macOS 27 (`26C5035r`, `MacBookPro18,3`)** and **iOS 27 (`24B156`)** u
 | **Display & GPU** | UBWC 4.0 GPU Compression | ✅ **Works** | `NativeAdrenoMetal` runs UBWC 4.0 internally (`ubwc_version=4`, `macrotile=1`); `surf=4` DPU scanout stays linear (`IDROID_DRM_UBWC=1` / `IDROID_UBWC_GMEM_CLEAR=1` opt-in) |
 | **Input & Hardware** | Native Control Center Brightness Slider | ❌ **Not Yet** | `ikernel` backlight bridge currently targets iOS (`AppleARMBacklight`), not macOS `DisplayServices`; use keyboard brightness keys or `hostctl brightness <1-100>` |
 | **Apps** | Antigravity IDE (Electron 34+/37+ `UtilityProcess`) | ❌ **Not Yet** | UI/GPU opens cleanly, but `UtilityProcess` workers hit `brk` (`signal 5`) on V8/sandbox init |
-| **Hardware** | Camera, Native macOS Bluetooth UI, AirDrop / Handoff | ❌ **Not Yet** | Linux BlueZ + PipeWire works for TWS/HID; native macOS CoreBluetooth bridge not wired yet |
+| **Hardware** | Bluetooth (BlueZ `hostctl bt` + Native `hci0` HCI Bridge) | 🚧 **In Progress** | Linux BlueZ + PipeWire audio/HID works via `hostctl bt`; native macOS `bluetoothd` H4 HCI bridge (`bt-bridge.py` + `0010` patch) ready via `IDROID_BT_NATIVE=1` |
+| **Hardware** | AirDrop (`UniXNU airdrop-compat` + Linux `owly` AWDL) | 🚧 **In Progress** | `libunixnu_airdrop_compat.dylib` injected into `rapportd` (`0009`) + `scripts/install-owly-airdrop.sh` & `hostctl airdrop on/off/send` saving directly to macOS `~/Downloads` |
+| **Hardware** | Camera, Handoff | ❌ **Not Yet** | Virtual UVC camera & Handoff not wired yet |
 
 ---
 

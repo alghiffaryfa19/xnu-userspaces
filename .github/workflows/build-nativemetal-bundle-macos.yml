@@ -10,7 +10,7 @@ on:
       macos_runner:
         required: false
         type: string
-        default: "macos-15"
+        default: "ubuntu-24.04-arm"
   workflow_dispatch:
     inputs:
       repository:
@@ -26,14 +26,14 @@ on:
         required: false
         default: "main"
       macos_runner:
-        description: "macOS runner (macos-15 has much shorter queue than macos-26)"
+        description: "Linux ARM64 runner using alghiffaryfa19/xcodebuild-linux-action-arm64"
         required: false
         type: choice
-        default: "macos-15"
+        default: "ubuntu-24.04-arm"
         options:
+          - ubuntu-24.04-arm
+          - ubuntu-24.04
           - macos-15
-          - macos-14
-          - macos-26
       macos_min_version:
         description: "Minimum macOS deployment target"
         required: false
@@ -41,13 +41,57 @@ on:
 
 jobs:
   build-bundle-macos:
-    name: Build & link NativeAdrenoMetal.bundle (arm64e-apple-darwin)
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    name: Build & link NativeAdrenoMetal.bundle (arm64e-apple-darwin on Linux ARM64)
+    runs-on: ${{ inputs.macos_runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 90
 
     steps:
       - name: Checkout xnu-userspaces
         uses: actions/checkout@v4
+
+      - name: Setup macOS cross-compilation toolchain (xcodebuild-linux-action-arm64)
+        id: macos-sdk
+        if: ${{ runner.os == 'Linux' }}
+        uses: alghiffaryfa19/xcodebuild-linux-action-arm64/actions/setup@main
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-version: "latest"
+          deployment-target: ${{ inputs.macos_min_version || '15.0' }}
+          install-codesign-shim: "true"
+
+      - name: Install Linux xcrun shim for macOS cross-compilation
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          SDK_PATH="${{ steps.macos-sdk.outputs.sdk-path }}"
+          SDK_VER="${{ steps.macos-sdk.outputs.sdk-version }}"
+          sudo tee /usr/local/bin/xcrun >/dev/null <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          SDK_PATH="${SDK_PATH}"
+          SDK_VER="${SDK_VER}"
+          while [ \$# -gt 0 ]; do
+            case "\$1" in
+              -sdk|--sdk) shift 2 ;;
+              --show-sdk-path) echo "\$SDK_PATH"; exit 0 ;;
+              --show-sdk-version) echo "\$SDK_VER"; exit 0 ;;
+              -f|--find)
+                case "\$2" in
+                  clang) command -v macos-arm64-clang ;;
+                  clang++) command -v macos-arm64-clang++ ;;
+                  ar) command -v llvm-ar || command -v ar ;;
+                  ranlib) command -v llvm-ranlib || command -v ranlib ;;
+                  strip) command -v llvm-strip || command -v strip ;;
+                  *) command -v "\$2" ;;
+                esac
+                exit 0
+                ;;
+              clang) shift; exec macos-arm64-clang "\$@" ;;
+              clang++) shift; exec macos-arm64-clang++ "\$@" ;;
+              *) exec "\$@" ;;
+            esac
+          done
+          EOF
+          sudo chmod 0755 /usr/local/bin/xcrun
 
       - name: Install Rust toolchain with rust-src for arm64e-apple-darwin
         run: |
@@ -57,7 +101,12 @@ jobs:
 
       - name: Install Meson, Ninja, Bison, Flex + Python deps
         run: |
-          brew install ninja bison flex
+          if [ "$(uname -s)" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ninja-build bison flex cmake python3-venv llvm
+          else
+            brew install ninja bison flex
+          fi
           python3 -m venv "$PWD/mesa-venv"
           "$PWD/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging
           "$PWD/mesa-venv/bin/meson" --version
@@ -229,7 +278,11 @@ jobs:
           open(p, 'w').write(s)
           "
 
-          export PATH="$PWD/mesa-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            export PATH="$PWD/mesa-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          else
+            export PATH="$PWD/mesa-venv/bin:$PATH"
+          fi
           SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
           CC="$(xcrun --sdk macosx -f clang)"
           CXX="$(xcrun --sdk macosx -f clang++)"
@@ -452,9 +505,14 @@ jobs:
           echo "=== Mach-O verification ==="
           file "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
           ls -lh "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
-          otool -L "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
-          otool -l "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" | grep -A 4 LC_BUILD_VERSION || true
-          nm -gU "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" | grep "OBJC_CLASS_\$_NativeAdrenoMetalDevice" || true
+          if command -v otool >/dev/null 2>&1; then
+            otool -L "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
+            otool -l "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" | grep -A 4 LC_BUILD_VERSION || true
+          elif command -v llvm-objdump >/dev/null 2>&1; then
+            llvm-objdump --macho --dylibs-used "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" || true
+          fi
+          (command -v llvm-nm || command -v nm) >/dev/null 2>&1 && \
+            "$(command -v llvm-nm || command -v nm)" -gU "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" | grep "OBJC_CLASS_\$_NativeAdrenoMetalDevice" || true
 
       - name: Upload NativeAdrenoMetal-mac.bundle artifact
         uses: actions/upload-artifact@v4

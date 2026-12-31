@@ -4,18 +4,19 @@ Subject: [PATCH] ikernel: inject UniXNU Apple Services dylibs on macOS at exec t
 Injects UniXNU compatibility dylibs directly via guest_env() in kernel/proc.cpp
 (only when present in guest /usr/lib and no explicit DYLD_INSERT_LIBRARIES override):
   - libunixnu_ids_compat.dylib -> identityservicesd
+  - libunixnu_airdrop_compat.dylib -> rapportd
   - libunixnu_music_bridge.dylib -> Music.app
   - libunixnu_ios_auth_compat.dylib -> akd, cloudd, cdpd, apsd, appstoreagent,
     appstored, amsaccountsd, itunesstored
 ---
- kernel/proc.cpp | 34 ++++++++++++++++++++++++++++++++++
- 1 file changed, 34 insertions(+)
+ kernel/proc.cpp | 37 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
 
 diff --git a/kernel/proc.cpp b/kernel/proc.cpp
 index 1111111..2222222 100644
 --- a/kernel/proc.cpp
 +++ b/kernel/proc.cpp
-@@ -703,6 +703,40 @@ int guest_env(const char* gpath, const char** out) {
+@@ -703,6 +703,43 @@ int guest_env(const char* gpath, const char** out) {
      if (path::resolve("/usr/libexec/idroid-sensors.dylib", true, host) == 0 && access(host, R_OK) == 0)
        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib";
    }
@@ -28,6 +29,9 @@ index 1111111..2222222 100644
 +    if (gp.ends_with("/identityservicesd")) {
 +      dylib = "/usr/lib/libunixnu_ids_compat.dylib";
 +      env_entry = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_ids_compat.dylib";
++    } else if (gp.ends_with("/rapportd")) {
++      dylib = "/usr/lib/libunixnu_airdrop_compat.dylib";
++      env_entry = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_airdrop_compat.dylib";
 +    } else if (gp.ends_with("/Music.app/Contents/MacOS/Music")) {
 +      dylib = "/usr/lib/libunixnu_music_bridge.dylib";
 +      env_entry = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_music_bridge.dylib";

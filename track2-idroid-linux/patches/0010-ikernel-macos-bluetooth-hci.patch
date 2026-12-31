@@ -1,0 +1,26 @@
+From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
+Subject: [PATCH] ikernel,fwprep: allow --bluetooth-socket HCI bridge on macOS models
+
+Enables ikernel's H4 virtual HCI transport (--bluetooth-socket) on Mac* models
+in addition to iPhone14,7 / 24B156 so Linux bt-bridge.py (AF_BLUETOOTH hci0)
+can expose native Bluetooth to macOS bluetoothd.
+---
+ kernel/bluetooth.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/bluetooth.cpp b/kernel/bluetooth.cpp
+index 1111111..2222222 100644
+--- a/kernel/bluetooth.cpp
++++ b/kernel/bluetooth.cpp
+@@ -26,8 +26,9 @@
+ namespace idroid::bluetooth {
+ 
+ bool supported(const char* machine, const char* build, const char* socket) {
+-  return !strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156") &&
+-         socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
++  bool ok_target = (!strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156")) ||
++                   (machine && !strncmp(machine, "Mac", 3));
++  return ok_target && socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
+ }
+ 
+ namespace {

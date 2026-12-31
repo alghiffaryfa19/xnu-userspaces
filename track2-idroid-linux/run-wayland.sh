@@ -251,6 +251,9 @@ cleanup() {
   if [ -n "${VIDEO_PID:-}" ]; then
     kill -KILL "$VIDEO_PID" 2>/dev/null || true
   fi
+  if [ -n "${BT_PID:-}" ]; then
+    kill -TERM "$BT_PID" 2>/dev/null || true
+  fi
   if [ -n "${BRIDGE_PID:-}" ]; then
     kill -KILL "$BRIDGE_PID" 2>/dev/null || true
   fi
@@ -617,6 +620,10 @@ if [ "$IS_MACOS" = "1" ] && [ -d "$ROOT_DIR/unixnu-apple-services" ] && command 
     cp -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_ids_compat.dylib" "$IDROID_ROOT/usr/lib/libunixnu_ids_compat.dylib"
     chmod 0755 "$IDROID_ROOT/usr/lib/libunixnu_ids_compat.dylib"
   fi
+  if [ -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_airdrop_compat.dylib" ]; then
+    cp -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_airdrop_compat.dylib" "$IDROID_ROOT/usr/lib/libunixnu_airdrop_compat.dylib"
+    chmod 0755 "$IDROID_ROOT/usr/lib/libunixnu_airdrop_compat.dylib"
+  fi
   if [ -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_music_bridge.dylib" ]; then
     cp -f "$ROOT_DIR/unixnu-apple-services/lib/libunixnu_music_bridge.dylib" "$IDROID_ROOT/usr/lib/libunixnu_music_bridge.dylib"
     chmod 0755 "$IDROID_ROOT/usr/lib/libunixnu_music_bridge.dylib"
@@ -634,7 +641,7 @@ if [ "$IS_MACOS" = "1" ] && [ -d "$ROOT_DIR/unixnu-apple-services" ] && command 
     chmod 0755 "$IDROID_ROOT/usr/libexec/unixnu-anisetted"
   fi
   python3 - "$IDROID_ROOT" "$ROOT_DIR/unixnu-apple-services" <<'PY' || true
-import pathlib, plistlib, sys
+import os, pathlib, plistlib, sys
 
 root = pathlib.Path(sys.argv[1])
 src = pathlib.Path(sys.argv[2])
@@ -694,14 +701,17 @@ if cache_path.exists():
 
     # 2b. Re-enable Apple Services daemons/agents previously dropped by stock fwprep
     #     (fwprep moves dropped plists into LaunchDaemons.orig / LaunchAgents.orig)
-    for svc_name in (
+    restore_svcs = [
         "com.apple.amsaccountsd.plist",
         "com.apple.amsengagementd.plist",
         "com.apple.cloudd.plist",
         "com.apple.apsd.plist",
         "com.apple.fairplaydeviceidentityd.plist",
         "com.apple.AirPlayXPCHelper.plist",
-    ):
+    ]
+    if os.environ.get("IDROID_BT_NATIVE") == "1":
+        restore_svcs.append("com.apple.bluetoothd.plist")
+    for svc_name in restore_svcs:
         for folder, orig_folder in (("LaunchDaemons", "LaunchDaemons.orig"), ("LaunchAgents", "LaunchAgents.orig")):
             key = f"/System/Library/{folder}/{svc_name}"
             dst_p = root / f"System/Library/{folder}/{svc_name}"
@@ -823,6 +833,15 @@ if [ "${IDROID_NO_VIDEO:-0}" != "1" ] && [ -f "$ROOT_DIR/track2-idroid-linux/vid
   python3 "$ROOT_DIR/track2-idroid-linux/video-bridge.py" "$AVC_SOCK" >> "$LOG_FILE" 2>&1 < /dev/null &
   VIDEO_PID=$!
   BRIDGE_ARGS+=(--avc-decoder --hevc-decoder --vp9-decoder --av1-decoder)
+fi
+
+# Optional native macOS Bluetooth HCI bridge (IDROID_BT_NATIVE=1 hands hci0 to macOS bluetoothd)
+BT_SOCK="$IDROID_ROOT/../bt.sock"
+rm -f "$BT_SOCK" 2>/dev/null || true
+if [ "${IDROID_BT_NATIVE:-0}" = "1" ] && [ -f "$ROOT_DIR/track2-idroid-linux/bt-bridge.py" ] && command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT_DIR/track2-idroid-linux/bt-bridge.py" "$BT_SOCK" "${IDROID_BT_HCI:-0}" >> "$LOG_FILE" 2>&1 < /dev/null &
+  BT_PID=$!
+  BRIDGE_ARGS+=(--bluetooth-socket "$BT_SOCK")
 fi
 
 setsid "$IKERNEL" \
