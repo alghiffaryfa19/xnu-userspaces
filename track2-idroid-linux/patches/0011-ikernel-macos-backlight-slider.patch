@@ -14,7 +14,7 @@ diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
 index 1111111..2222222 100644
 --- a/kernel/iokit.cpp
 +++ b/kernel/iokit.cpp
-@@ -4671,8 +4671,24 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
+@@ -4671,8 +4671,22 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
    if (g_nodes[node].cls == "AppleARMBacklight") {
      // CoreBrightness writes a 16.16 slider position independently of physical nits.
 -    const Value* level = v.get("DisplayBrightnessSliderPosition");
