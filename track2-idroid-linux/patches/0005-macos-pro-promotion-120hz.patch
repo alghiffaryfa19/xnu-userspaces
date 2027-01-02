@@ -80,4 +80,23 @@ index 1111111..2222222 100644
  	}
  
  	macFills := map[string][]byte{
+@@ -495,14 +495,14 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
+ 						{"HorizontalAttributes", vDict{
+ 							{"Active", vU32(2340)},
+ 							{"Total", vU32(2420)},
+-							{"PreciseSyncRate", vU32(60 << 16)},
+-							{"SyncRate", vU32(60 << 16)},
++							{"PreciseSyncRate", vU32(120 << 16)},
++							{"SyncRate", vU32(120 << 16)},
+ 						}},
+ 						{"VerticalAttributes", vDict{
+ 							{"Active", vU32(1080)},
+ 							{"Total", vU32(1140)},
+-							{"PreciseSyncRate", vU32(60 << 16)},
+-							{"SyncRate", vU32(60 << 16)},
++							{"PreciseSyncRate", vU32(120 << 16)},
++							{"SyncRate", vU32(120 << 16)},
+ 						}},
+ 						{"ColorModes", vArray{vU32(1)}},
+ 					},
 
