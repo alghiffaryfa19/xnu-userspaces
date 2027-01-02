@@ -434,6 +434,23 @@ jobs:
             -Inativemetal/cpp/air-to-nir/include \
             -c nativemetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o build-objc/NativeAdrenoMetalV2.o
 
+          if [ -f nativemetal/objc/NativeAdrenoMetalV2/NMV2BinaryArchiveCodec.cpp ]; then
+            "$CXX" -std=c++20 -O2 -arch arm64e -isysroot "$SDK_PATH" -mmacosx-version-min="$MAC_MIN" \
+              -Inativemetal/objc/NativeAdrenoMetalV2 \
+              -Inativemetal/schema/include \
+              -Inativemetal/cpp/air-to-nir/include \
+              -c nativemetal/objc/NativeAdrenoMetalV2/NMV2BinaryArchiveCodec.cpp -o build-objc/NMV2BinaryArchiveCodec.o
+          fi
+
+          if [ -f nativemetal/objc/NativeAdrenoMetalV2/NMV2BinaryArchiveKey.mm ]; then
+            "$CXX" -std=c++20 -ObjC++ -fobjc-arc -O2 -arch arm64e -isysroot "$SDK_PATH" -mmacosx-version-min="$MAC_MIN" \
+              -include build-objc/macos15_compat.h \
+              -Inativemetal/objc/NativeAdrenoMetalV2 \
+              -Inativemetal/schema/include \
+              -Inativemetal/cpp/air-to-nir/include \
+              -c nativemetal/objc/NativeAdrenoMetalV2/NMV2BinaryArchiveKey.mm -o build-objc/NMV2BinaryArchiveKey.o
+          fi
+
       - name: Link & codesign NativeAdrenoMetal-mac.bundle (arm64e-apple-darwin)
         run: |
           SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
@@ -459,8 +476,7 @@ jobs:
             -Wl,-dead_strip \
             -Wl,-U,_OBJC_CLASS_\$_MTLFunctionReflection \
             -Wl,-U,_OBJC_METACLASS_\$_MTLFunctionReflection \
-            build-objc/NativeAdrenoMetalV2.o \
-            build-objc/RustPacBoundary.o \
+            build-objc/*.o \
             nativemetal/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a \
             build-cpp/libpm4_a740.a \
             build-cpp/libcompiler_shim.a \
