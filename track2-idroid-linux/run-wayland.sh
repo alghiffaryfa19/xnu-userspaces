@@ -622,6 +622,30 @@ if nb != b:
 PY
 fi
 
+# Auto-apply 26C5035r dyld_shared_cache 4-byte patches (libmalloc xzone + CoreUI Settings icons)
+if [ "$IS_MACOS" = "1" ] && [ -d "$IDROID_ROOT/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld" ]; then
+  python3 - "$IDROID_ROOT/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld" <<'PY' 2>/dev/null || true
+import os, pathlib, struct, sys
+d = pathlib.Path(sys.argv[1])
+for fname, off, old_i, new_i in [
+    ("dyld_shared_cache_arm64e.01", 0x1aa8f74, 0x395aa108, 0x52800008),
+    ("dyld_shared_cache_arm64e.03", 0x704fbe8, 0x1a9f551a, 0x5280001a),
+]:
+    p = d / fname
+    if not p.exists():
+        continue
+    with open(p, "rb") as f:
+        f.seek(off)
+        cur = struct.unpack("<I", f.read(4))[0]
+    if cur == old_i:
+        os.chmod(p, 0o644)
+        with open(p, "r+b") as f:
+            f.seek(off)
+            f.write(struct.pack("<I", new_i))
+        os.chmod(p, 0o555)
+PY
+fi
+
 # Auto-stage UniXNU Apple Services suite (Apple ID / iCloud / Mac App Store / Apple Music / AirPlay):
 #   - libunixnu_ids_compat.dylib -> injected into identityservicesd (MessageProtection P-256/Kyber1024 + SEP-absent BAA)
 #   - libunixnu_music_bridge.dylib -> injected into Music.app (EME+MSE playback out-of-the-box + FairPlay bridge)
