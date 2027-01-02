@@ -23,10 +23,10 @@ on:
         type: boolean
         default: true
       macos_runner:
-        description: "Runner for Apple cross-compile jobs (ubuntu-24.04-arm uses alghiffaryfa19/xcodebuild-linux-action-arm64)"
+        description: "Runner for Apple arm64e jobs (macos-15 required for true arm64e PAC Mach-O; ld64.lld on Linux only emits arm64)"
         required: false
         type: choice
-        default: "ubuntu-24.04-arm"
+        default: "macos-15"
         options:
           - ubuntu-24.04-arm
           - ubuntu-24.04
@@ -41,7 +41,7 @@ jobs:
     if: ${{ inputs.rebuild_nativemetal != false }}
     uses: ./.github/workflows/build-nativemetal-bundle-macos.yml
     with:
-      macos_runner: ${{ inputs.macos_runner || 'ubuntu-24.04-arm' }}
+      macos_runner: ${{ inputs.macos_runner || 'macos-15' }}
 
   build-apple-services-macos:
     name: Build UniXNU Apple Services (ids-compat, airdrop-compat, MusicBridge, corefp-helper, anisetted)

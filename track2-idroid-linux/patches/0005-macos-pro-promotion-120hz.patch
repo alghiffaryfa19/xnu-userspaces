@@ -57,3 +57,27 @@ index 1111111..2222222 100644
  // Nominal-deadline scanout pacer: advances `next_scan_us` by the full refresh period while
  // allowing bounded early delivery (period / 10) for VSync jitter. Steady refresh-rate swaps
  // do not phase-beat against the throttle, idle gaps reset the deadline without accumulating
+diff --git a/tools/fwprep/macos.go b/tools/fwprep/macos.go
+index 1111111..2222222 100644
+--- a/tools/fwprep/macos.go
++++ b/tools/fwprep/macos.go
+@@ -78,14 +78,12 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
+ 	modelStr := macDevice
+ 	if v, ok := dt.prop("model"); ok && cstr(v) != "" {
+ 		modelStr = cstr(v)
+ 	}
+-	compatBytes := []byte("J313AP\x00MacBookAir10,1\x00AppleARM\x00")
+-	if v, ok := dt.prop("compatible"); ok && len(v) > 0 {
+-		compatBytes = v
+-	}
+-	platName := cstr(compatBytes)
++	modelStr = "MacBookPro18,3"
++	compatBytes := []byte("J314sAP\x00MacBookPro18,3\x00AppleARM\x00")
++	platName := "J314sAP"
+ 	if platName == "" {
+-		platName = "J313AP"
++		platName = "J314sAP"
+ 	}
+ 
+ 	macFills := map[string][]byte{
+

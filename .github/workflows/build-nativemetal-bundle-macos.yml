@@ -6,11 +6,11 @@ on:
       nativemetal_ref:
         required: false
         type: string
-        default: "fuxi/ycbcr-csc-turnip"
+        default: "main"
       macos_runner:
         required: false
         type: string
-        default: "ubuntu-24.04-arm"
+        default: "macos-15"
   workflow_dispatch:
     inputs:
       repository:
@@ -22,14 +22,14 @@ on:
           - UniXNU/NativeMetal
           - zus12873/NativeMetal
       nativemetal_ref:
-        description: "Git ref/branch (fuxi/ycbcr-csc-turnip = glitch-free A740 daily driver; main = experimental GMEM #138)"
+        description: "Git ref/branch (main = PR #179 reclaim-after-retirement + #156 YCbCr P420 + #163 NIR opts + #119 binary archives)"
         required: false
-        default: "fuxi/ycbcr-csc-turnip"
+        default: "main"
       macos_runner:
-        description: "Linux ARM64 runner using alghiffaryfa19/xcodebuild-linux-action-arm64"
+        description: "Runner (macos-15 required for true arm64e PAC Mach-O; ld64.lld on Linux only emits arm64)"
         required: false
         type: choice
-        default: "ubuntu-24.04-arm"
+        default: "macos-15"
         options:
           - ubuntu-24.04-arm
           - ubuntu-24.04
