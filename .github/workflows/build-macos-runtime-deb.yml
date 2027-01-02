@@ -66,14 +66,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build llvm
           SDK_PATH="${{ steps.macos-sdk.outputs.sdk-path }}"
           SDK_VER="${{ steps.macos-sdk.outputs.sdk-version }}"
-          sudo tee /usr/local/bin/macos-arm64e-clang >/dev/null <<EOF
-          #!/usr/bin/env bash
-          exec macos-arm64-clang -target arm64e-apple-macos15.0 "\$@" -target arm64e-apple-macos15.0 -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument
-          EOF
-          sudo tee /usr/local/bin/macos-arm64e-clang++ >/dev/null <<EOF
-          #!/usr/bin/env bash
-          exec macos-arm64-clang++ -target arm64e-apple-macos15.0 "\$@" -target arm64e-apple-macos15.0 -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument
-          EOF
+          sed 's/arm64-apple/arm64e-apple/g; s/-arch arm64\b/-arch arm64e/g' "$(command -v macos-arm64-clang)" | sudo tee /usr/local/bin/macos-arm64e-clang >/dev/null
+          sed 's/arm64-apple/arm64e-apple/g; s/-arch arm64\b/-arch arm64e/g' "$(command -v macos-arm64-clang++)" | sudo tee /usr/local/bin/macos-arm64e-clang++ >/dev/null
           sudo chmod 0755 /usr/local/bin/macos-arm64e-clang /usr/local/bin/macos-arm64e-clang++
           sudo tee /usr/local/bin/xcrun >/dev/null <<EOF
           #!/usr/bin/env bash
@@ -96,8 +90,8 @@ jobs:
                 esac
                 exit 0
                 ;;
-              clang) shift; exec /usr/local/bin/macos-arm64e-clang "\$@" ;;
-              clang++) shift; exec /usr/local/bin/macos-arm64e-clang++ "\$@" ;;
+              clang) shift; exec /usr/local/bin/macos-arm64e-clang "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
+              clang++) shift; exec /usr/local/bin/macos-arm64e-clang++ "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
               *) exec "\$@" ;;
             esac
           done
