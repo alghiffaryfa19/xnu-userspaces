@@ -304,6 +304,7 @@ case "$GPU_BACKEND" in
         --gpu-not iconservicesagent
         --gpu-not ControlCenter
         --gpu-not Terminal
+        --gpu-not "System Settings"
         --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
         --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
       )
@@ -607,6 +608,18 @@ if [ "$IS_MACOS" = "1" ] && [ -x "$ROOT_DIR/work/runtime/bin/fwprep" ] && \
    ! grep -qa "AppleARMBacklight" "$IDROID_ROOT/System/Library/Caches/idroid/registry.bin" 2>/dev/null; then
   rm -f "$IDROID_ROOT/System/Library/Caches/idroid/registry.version" 2>/dev/null || true
   "$ROOT_DIR/work/runtime/bin/fwprep" registry -root "$IDROID_ROOT" || true
+fi
+
+# Ensure About This Mac / System Settings advertises MacBook Pro (MacBookPro18,3)
+if [ "$IS_MACOS" = "1" ] && [ -f "$IDROID_ROOT/System/Library/Caches/idroid/registry.bin" ]; then
+  python3 - "$IDROID_ROOT/System/Library/Caches/idroid/registry.bin" <<'PY' 2>/dev/null || true
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+b = p.read_bytes()
+nb = b.replace(b"MacBook Air (M1, 2020)", b"MacBook Pro (14-inch)\x00").replace(b"MacBookAir10,1", b"MacBookPro18,3")
+if nb != b:
+    p.write_bytes(nb)
+PY
 fi
 
 # Auto-stage UniXNU Apple Services suite (Apple ID / iCloud / Mac App Store / Apple Music / AirPlay):
