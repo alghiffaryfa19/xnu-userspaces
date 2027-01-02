@@ -66,6 +66,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build llvm
           SDK_PATH="${{ steps.macos-sdk.outputs.sdk-path }}"
           SDK_VER="${{ steps.macos-sdk.outputs.sdk-version }}"
+          sudo tee /usr/local/bin/macos-arm64e-clang >/dev/null <<EOF
+          #!/usr/bin/env bash
+          exec macos-arm64-clang -target arm64e-apple-macos15.0 "\$@" -target arm64e-apple-macos15.0 -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument
+          EOF
+          sudo tee /usr/local/bin/macos-arm64e-clang++ >/dev/null <<EOF
+          #!/usr/bin/env bash
+          exec macos-arm64-clang++ -target arm64e-apple-macos15.0 "\$@" -target arm64e-apple-macos15.0 -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument
+          EOF
+          sudo chmod 0755 /usr/local/bin/macos-arm64e-clang /usr/local/bin/macos-arm64e-clang++
           sudo tee /usr/local/bin/xcrun >/dev/null <<EOF
           #!/usr/bin/env bash
           set -euo pipefail
@@ -78,8 +87,8 @@ jobs:
               --show-sdk-version) echo "\$SDK_VER"; exit 0 ;;
               -f|--find)
                 case "\$2" in
-                  clang) command -v macos-arm64-clang ;;
-                  clang++) command -v macos-arm64-clang++ ;;
+                  clang) echo /usr/local/bin/macos-arm64e-clang ;;
+                  clang++) echo /usr/local/bin/macos-arm64e-clang++ ;;
                   ar) command -v llvm-ar || command -v ar ;;
                   ranlib) command -v llvm-ranlib || command -v ranlib ;;
                   strip) command -v llvm-strip || command -v strip ;;
@@ -87,8 +96,8 @@ jobs:
                 esac
                 exit 0
                 ;;
-              clang) shift; exec macos-arm64-clang "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
-              clang++) shift; exec macos-arm64-clang++ "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
+              clang) shift; exec /usr/local/bin/macos-arm64e-clang "\$@" ;;
+              clang++) shift; exec /usr/local/bin/macos-arm64e-clang++ "\$@" ;;
               *) exec "\$@" ;;
             esac
           done
@@ -206,6 +215,7 @@ jobs:
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0008-fwprep-macos-apple-services.patch"
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0009-ikernel-macos-unixnu-dylib-inject.patch"
           git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0010-ikernel-macos-bluetooth-hci.patch"
+          git -C idroid-src apply "$PWD/track2-idroid-linux/patches/0011-ikernel-macos-backlight-slider.patch"
 
           cmake -S idroid-src -B build-ikernel -DCMAKE_BUILD_TYPE=Release
           cmake --build build-ikernel --target ikernel -j"$(nproc)"

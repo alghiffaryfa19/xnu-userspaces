@@ -284,7 +284,20 @@ jobs:
           vm.swappiness = 10
           vm.vfs_cache_pressure = 50
           vm.page-cluster = 0
+          vm.overcommit_memory = 1
           EOF
+
+          # Blacklist Qualcomm fastrpc on 16K page-size kernels (prevents 4K SMMU fault ADSP crash loop)
+          mkdir -p "$ROOTFS/etc/modprobe.d"
+          cat > "$ROOTFS/etc/modprobe.d/blacklist-fastrpc-16k.conf" <<'EOF'
+          blacklist fastrpc
+          install fastrpc /bin/false
+          EOF
+          chroot "$ROOTFS" systemctl disable adsprpcd_audiopd.service adsprpcd.service 2>/dev/null || true
+
+          # Prefer IPv4 over IPv6 in getaddrinfo (avoids 10s CDN timeouts on IPv4-only routers)
+          grep -q "precedence ::ffff:0:0/96  100" "$ROOTFS/etc/gai.conf" 2>/dev/null || \
+            echo "precedence ::ffff:0:0/96  100" >> "$ROOTFS/etc/gai.conf"
 
           cat > "$ROOTFS/etc/systemd/system/getty@tty1.service.d/autologin.conf" <<EOF
           [Service]

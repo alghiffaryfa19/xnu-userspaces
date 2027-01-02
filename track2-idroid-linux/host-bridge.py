@@ -363,17 +363,43 @@ def read_linux_wifi(iface: str):
         # Matches upstream iDroid wifi::ScanEntry (564 bytes):
         # int32 rssi, uint32 frequency, uint16 capability, uint8 security, uint8 ssid_len,
         # uint8 ssid[32], uint8 bssid[6], uint16 ie_len, uint8 ies[512]
+        # Build minimal IEEE 802.11 capability (ESS + short preamble + privacy if secured)
+        # and IEs (Tag 0 SSID, Tag 3 DS channel, Tag 48 RSN for WPA2/WPA3) so macOS
+        # CoreWLAN / airportd displays all scanned networks instead of "No Networks".
+        cap = 0x0401 | (0x0010 if e_sec != SEC_OPEN else 0)
+        ies = bytearray()
+        ies += bytes([0, len(e_ssid_b)]) + e_ssid_b
+        # Channel from frequency (2.4GHz or 5GHz)
+        ch = 1
+        if 2412 <= e_freq <= 2472:
+            ch = (e_freq - 2407) // 5
+        elif e_freq == 2484:
+            ch = 14
+        elif 5180 <= e_freq <= 5885:
+            ch = (e_freq - 5000) // 5
+        ies += bytes([3, 1, ch & 0xFF])
+        if e_sec in (SEC_WPA2, SEC_WPA3):
+            # Minimal valid RSN IE (Tag 48, len 20: ver=1, CCMP group, 1x CCMP pairwise, 1x PSK/SAE AKM)
+            akm = 8 if e_sec == SEC_WPA3 else 2
+            ies += bytes([
+                48, 20, 1, 0,
+                0x00, 0x0F, 0xAC, 4,
+                1, 0, 0x00, 0x0F, 0xAC, 4,
+                1, 0, 0x00, 0x0F, 0xAC, akm,
+                0, 0,
+            ])
+        ie_len = min(len(ies), 512)
         scan_body += struct.pack(
             "<iIHBB32s6sH512s",
             e_rssi,
             e_freq,
-            0,
+            cap,
             e_sec,
             len(e_ssid_b),
             e_ssid_b.ljust(32, b"\x00"),
             e_bssid,
-            0,
-            b"\x00" * 512,
+            ie_len,
+            bytes(ies[:ie_len]).ljust(512, b"\x00"),
         )
     return report_pkt, bytes(scan_body), len(scan_entries), (powered, associated, ssid_b.decode("utf-8", errors="ignore"), len(scan_entries))
 
@@ -384,7 +410,9 @@ def handle_wifi_cmd(iface: str, kind: int, arg: int, ssid: str, psk: str):
         print(f"host-bridge: wifi cmd POWER -> {state}", flush=True)
         subprocess.run(["nmcli", "radio", "wifi", state], capture_output=True, timeout=8)
     elif kind == CMD_SCAN:
-        subprocess.run(["nmcli", "dev", "wifi", "rescan", "ifname", iface], capture_output=True, timeout=8)
+        r = subprocess.run(["nmcli", "dev", "wifi", "rescan", "ifname", iface], capture_output=True, timeout=8)
+        if r.returncode != 0:
+            subprocess.run(["sudo", "-n", "nmcli", "dev", "wifi", "rescan", "ifname", iface], capture_output=True, timeout=8)
     elif kind == CMD_ASSOCIATE and ssid:
         print(f"host-bridge: wifi cmd ASSOCIATE -> ssid='{ssid}' (has_psk={bool(psk)})", flush=True)
         if psk:
@@ -395,7 +423,9 @@ def handle_wifi_cmd(iface: str, kind: int, arg: int, ssid: str, psk: str):
             if r.returncode == 0:
                 return
             cmd = ["nmcli", "dev", "wifi", "connect", ssid, "ifname", iface]
-        subprocess.run(cmd, capture_output=True, timeout=15)
+        r = subprocess.run(cmd, capture_output=True, timeout=15)
+        if r.returncode != 0:
+            subprocess.run(["sudo", "-n"] + cmd, capture_output=True, timeout=15)
     elif kind == CMD_DISASSOCIATE:
         print(f"host-bridge: wifi cmd DISASSOCIATE -> {iface}", flush=True)
         subprocess.run(["nmcli", "dev", "disconnect", iface], capture_output=True, timeout=8)
@@ -417,9 +447,18 @@ def wifi_loop(sock_path: str):
             scan_seq = 0
             pending_scan_seq = None
             next_poll = 0.0
+            next_rescan = time.monotonic() + 5.0
             rx_buf = bytearray()
             while True:
                 now = time.monotonic()
+                if now >= next_rescan:
+                    # Background non-blocking rescan so macOS Wi-Fi menu always sees fresh APs
+                    subprocess.Popen(
+                        ["nmcli", "dev", "wifi", "rescan", "ifname", iface],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    next_rescan = now + 20.0
                 if now >= next_poll:
                     report_pkt, scan_body, scan_count, summary = read_linux_wifi(iface)
                     if not announced:
@@ -558,7 +597,7 @@ def set_linux_brightness(pct: int):
     # Try brightnessctl first (works directly without root on Xiaomi Pad 6S Pro / video group)
     try:
         r = subprocess.run(
-            ["brightnessctl", "-q", "set", f"{pct}%"],
+            ["brightnessctl", "-c", "backlight", "-q", "set", f"{pct}%"],
             capture_output=True,
             timeout=3,
         )
@@ -624,6 +663,9 @@ def set_linux_volume(vol: float):
         subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{vol:.3f}"], capture_output=True, timeout=4)
 
 
+_vol_sync_event = threading.Event()
+
+
 def volume_loop(vol_sock: str):
     """Bidirectional macOS <-> Linux PipeWire audio volume bridge over volume.sock ('IDVL' + f32)."""
     announced = False
@@ -644,7 +686,7 @@ def volume_loop(vol_sock: str):
             next_poll = time.monotonic() + 1.5
             rx = bytearray()
             while True:
-                rlist, _, _ = select.select([s], [], [], 0.25)
+                rlist, _, _ = select.select([s], [], [], 0.15)
                 if rlist:
                     chunk = s.recv(256)
                     if not chunk:
@@ -657,7 +699,8 @@ def volume_loop(vol_sock: str):
                             set_linux_volume(vol)
                             last_host_vol = max(0.0, min(1.0, vol))
                 now = time.monotonic()
-                if now >= next_poll:
+                if _vol_sync_event.is_set() or now >= next_poll:
+                    _vol_sync_event.clear()
                     hv = get_linux_volume()
                     if hv is not None and (last_host_vol is None or abs(hv - last_host_vol) >= 0.015):
                         s.sendall(struct.pack("<If", MAGIC_IDVL, hv))
@@ -889,10 +932,13 @@ def hardware_keys_loop():
                     if code == KEY_VOLUMEUP:
                         subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], capture_output=True, timeout=3)
                         subprocess.run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"], capture_output=True, timeout=3)
+                        _vol_sync_event.set()
                     elif code == KEY_VOLUMEDOWN:
                         subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"], capture_output=True, timeout=3)
+                        _vol_sync_event.set()
                     elif code == KEY_MUTE and val == 1:
                         subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], capture_output=True, timeout=3)
+                        _vol_sync_event.set()
                     elif code == KEY_BRIGHTNESSUP:
                         cur = get_linux_brightness_pct()
                         set_linux_brightness(min(100, cur + 10))

@@ -274,9 +274,44 @@ pub fn connect_idroid(
                 while let Ok(newer) = bright_rx.try_recv() {
                     pct = newer;
                 }
-                let _ = std::process::Command::new("brightnessctl")
-                    .args(["-q", "set", &format!("{pct}%")])
-                    .status();
+                let ok = std::process::Command::new("brightnessctl")
+                    .args(["-c", "backlight", "-q", "set", &format!("{pct}%")])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    if let Ok(entries) = std::fs::read_dir("/sys/class/backlight") {
+                        for entry in entries.flatten() {
+                            let dir = entry.path();
+                            let max_b: i64 = std::fs::read_to_string(dir.join("max_brightness"))
+                                .ok()
+                                .and_then(|s| s.trim().parse().ok())
+                                .unwrap_or(0);
+                            if max_b > 0 {
+                                let target = ((max_b * pct as i64) / 100).clamp(1, max_b);
+                                let name = entry.file_name().to_string_lossy().to_string();
+                                let _ = std::process::Command::new("gdbus")
+                                    .args([
+                                        "call",
+                                        "--system",
+                                        "--dest",
+                                        "org.freedesktop.login1",
+                                        "--object-path",
+                                        "/org/freedesktop/login1/session/auto",
+                                        "--method",
+                                        "org.freedesktop.login1.Session.SetBrightness",
+                                        "backlight",
+                                        &name,
+                                        &target.to_string(),
+                                    ])
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status();
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         });
         let mut last_brightness_pct: Option<u32> = None;

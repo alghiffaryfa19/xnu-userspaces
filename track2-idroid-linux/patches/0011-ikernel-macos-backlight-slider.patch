@@ -1,0 +1,42 @@
+From: alghiffaryfa19 <alghiffaryfa19@users.noreply.github.com>
+Subject: [PATCH] ikernel: forward macOS CoreBrightness AppleARMBacklight keys to hostlink::brightness
+
+macOS CoreBrightness / Control Center sets "brightness" (16.16 fixed or float)
+or "linear-brightness" / "DisplayBrightness" on AppleARMBacklight in addition
+to iOS's "DisplayBrightnessSliderPosition". Accept all of them and forward the
+0..65536 normalized level to hostlink::brightness() so the Control Center
+slider drives the Linux backlight directly.
+---
+ kernel/iokit.cpp | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
+index 1111111..2222222 100644
+--- a/kernel/iokit.cpp
++++ b/kernel/iokit.cpp
+@@ -4671,8 +4671,25 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
+   if (g_nodes[node].cls == "AppleARMBacklight") {
+     // CoreBrightness writes a 16.16 slider position independently of physical nits.
+-    const Value* level = v.get("DisplayBrightnessSliderPosition");
++    const Value* level = v.get("DisplayBrightnessSliderPosition");
++    if (!level) level = v.get("brightness");
++    if (!level) level = v.get("linear-brightness");
++    if (!level) level = v.get("DisplayBrightness");
+     if (level && level->t == Value::kNumber && !level->is_float() && level->num <= 65536)
+       hostlink::brightness(static_cast<uint32_t>(level->num));
++    else if (level && level->t == Value::kNumber && !level->is_float() && level->num > 65536) {
++      // Some macOS CoreBrightness paths pass 0..0x1000000 or 0..1000 nits/milli-units;
++      // clamp 16.16 or scale percentage cleanly.
++      uint64_t scaled = (level->num <= 100) ? (level->num * 65536ull / 100ull) : 65536ull;
++      hostlink::brightness(static_cast<uint32_t>(scaled));
++    } else if (level && level->t == Value::kNumber && level->is_float()) {
++      double f = level->f;
++      if (f < 0.0) f = 0.0;
++      if (f > 1.0) f = 1.0;
++      hostlink::brightness(static_cast<uint32_t>(f * 65536.0 + 0.5));
++    } else {
++      ILOG(kMissing, "AppleARMBacklight set_properties: %s", describe(v).c_str());
++    }
+     return;
+   }
+   if (!g_nodes[node].hotplug()) (void)apply_hid_params(v);

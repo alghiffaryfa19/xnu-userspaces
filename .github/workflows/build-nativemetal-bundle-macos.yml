@@ -6,7 +6,7 @@ on:
       nativemetal_ref:
         required: false
         type: string
-        default: "main"
+        default: "fuxi/ycbcr-csc-turnip"
       macos_runner:
         required: false
         type: string
@@ -22,9 +22,9 @@ on:
           - UniXNU/NativeMetal
           - zus12873/NativeMetal
       nativemetal_ref:
-        description: "Git ref/branch (main includes A740 GMEM #138 + ordering #153 + barrier #155)"
+        description: "Git ref/branch (fuxi/ycbcr-csc-turnip = glitch-free A740 daily driver; main = experimental GMEM #138)"
         required: false
-        default: "main"
+        default: "fuxi/ycbcr-csc-turnip"
       macos_runner:
         description: "Linux ARM64 runner using alghiffaryfa19/xcodebuild-linux-action-arm64"
         required: false
@@ -59,11 +59,21 @@ jobs:
           deployment-target: ${{ inputs.macos_min_version || '15.0' }}
           install-codesign-shim: "true"
 
-      - name: Install Linux xcrun shim for macOS cross-compilation
+      - name: Install Linux xcrun shim for macOS arm64e cross-compilation
         if: ${{ runner.os == 'Linux' }}
         run: |
           SDK_PATH="${{ steps.macos-sdk.outputs.sdk-path }}"
           SDK_VER="${{ steps.macos-sdk.outputs.sdk-version }}"
+          MAC_MIN="${{ inputs.macos_min_version || '15.0' }}"
+          sudo tee /usr/local/bin/macos-arm64e-clang >/dev/null <<EOF
+          #!/usr/bin/env bash
+          exec macos-arm64-clang -target arm64e-apple-macos${MAC_MIN} "\$@" -target arm64e-apple-macos${MAC_MIN} -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument
+          EOF
+          sudo tee /usr/local/bin/macos-arm64e-clang++ >/dev/null <<EOF
+          #!/usr/bin/env bash
+          exec macos-arm64-clang++ -target arm64e-apple-macos${MAC_MIN} "\$@" -target arm64e-apple-macos${MAC_MIN} -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument
+          EOF
+          sudo chmod 0755 /usr/local/bin/macos-arm64e-clang /usr/local/bin/macos-arm64e-clang++
           sudo tee /usr/local/bin/xcrun >/dev/null <<EOF
           #!/usr/bin/env bash
           set -euo pipefail
@@ -76,8 +86,8 @@ jobs:
               --show-sdk-version) echo "\$SDK_VER"; exit 0 ;;
               -f|--find)
                 case "\$2" in
-                  clang) command -v macos-arm64-clang ;;
-                  clang++) command -v macos-arm64-clang++ ;;
+                  clang) echo /usr/local/bin/macos-arm64e-clang ;;
+                  clang++) echo /usr/local/bin/macos-arm64e-clang++ ;;
                   ar) command -v llvm-ar || command -v ar ;;
                   ranlib) command -v llvm-ranlib || command -v ranlib ;;
                   strip) command -v llvm-strip || command -v strip ;;
@@ -85,8 +95,8 @@ jobs:
                 esac
                 exit 0
                 ;;
-              clang) shift; exec macos-arm64-clang "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
-              clang++) shift; exec macos-arm64-clang++ "\$@" -Wno-error=fuse-ld-path -Wno-fuse-ld-path -Wno-unused-command-line-argument ;;
+              clang) shift; exec /usr/local/bin/macos-arm64e-clang "\$@" ;;
+              clang++) shift; exec /usr/local/bin/macos-arm64e-clang++ "\$@" ;;
               *) exec "\$@" ;;
             esac
           done
@@ -515,6 +525,12 @@ jobs:
           echo "=== Mach-O verification ==="
           file "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
           ls -lh "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
+          python3 - "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" <<'PY'
+          import struct, sys
+          m, ct, cs, ft = struct.unpack("<IIII", open(sys.argv[1], "rb").read(16))
+          print(f"Mach-O header: magic=0x{m:08x} cputype=0x{ct:08x} cpusub=0x{cs:08x} filetype={ft}")
+          assert (cs & 0xff) == 2, f"Expected arm64e (cpusub & 0xff == 2), got 0x{cs:08x}!"
+          PY
           if command -v otool >/dev/null 2>&1; then
             otool -L "$BUNDLE/Contents/MacOS/NativeAdrenoMetal"
             otool -l "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" | grep -A 4 LC_BUILD_VERSION || true
