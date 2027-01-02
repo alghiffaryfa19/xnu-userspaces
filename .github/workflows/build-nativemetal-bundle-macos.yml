@@ -421,6 +421,9 @@ jobs:
           };
           @interface MTLFunctionReflection : NSObject
           @end
+          @interface MTLSamplerDescriptor (MacOS26Compat)
+          @property (nonatomic) float lodBias;
+          @end
           #endif
           EOF
 
